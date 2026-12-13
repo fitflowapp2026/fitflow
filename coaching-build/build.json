@@ -1,0 +1,30 @@
+{
+  "nota": "Versione compilata della sezione «Alimentazione e allenamento». Non modificare a mano: la aggiorna scripts/build-coaching.js.",
+  "builtAt": "2026-12-02T23:11:55.824Z",
+  "supabaseFile": "/@supabase/supabase-js@2.119.0/dist/umd/supabase.js",
+  "supabaseIntegrity": "sha256-qGftvPsCk3Cu7HIj3WGAtWC2IfvjvGTGWE+wNp0be84=",
+  "source": "8f303aefe987a4757666947f5385483c2eab8bcc0c903af0310f5e1a93321959",
+  "files": {
+    "assets/ClientPortal-BHH_JFZl.js": "5ba234d2a4e670bb5f35aea17e0959a382e92f33be1845e057f805fca6d1ca5a",
+    "assets/CoachApp-px6OGnrK.js": "59a03e9bd82d81799751564f43c3815cef06a1f02225bb0b923f48f0dc6e0357",
+    "assets/Figure-B7raxXhc.js": "9f11f67e857313d0ae6af35d84ae5cb0d13810294ae1dfe67a1005f8d3cc23bc",
+    "assets/LinkPortal-i20iAp8_.js": "e88415f2ab3236f3a343f25987b75e994b9927499ac507b6e0881f76b1e42717",
+    "assets/Print-DjHzCG35.js": "3453e7f374a5a299910a1867ab157e4215be4f6e6c33fa501c065080aacfca08",
+    "assets/eye-6kOUnalW.js": "d25c1ef4e1862fb518a2760b3203ba3a6d2fd0221d953b3282ff66662d94abd2",
+    "assets/index-BV29J1Yp.css": "a24b6fe73f8b7fb9be1fdd04d36513494c291bf4e691e8a669e7006eb4dd1ca2",
+    "assets/index-CRsK2UyZ.js": "b1ccfae8ae32c08a6ce56b35541f81a543a320741369f41d033c400266b8cc78",
+    "assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2": "ca157063339ac4ad418f214f3abfed119b0798ab4d377386ce5c9e5a7a435ebd",
+    "assets/inter-cyrillic-wght-normal-DqGufNeO.woff2": "71d5ee93cc1e9f1d520a3a8b66456de18c7879d8df09d57fcd2eaff75fef0075",
+    "assets/inter-greek-ext-wght-normal-DlzME5K_.woff2": "6e9e020a25f9b56d418f2c085b1d3c09725a4da23fe693a5b463064606732190",
+    "assets/inter-greek-wght-normal-CkhJZR-_.woff2": "1be3448e292fbf05ffe176fe1e43f135013d50b1e7d324ad1a558f623d3bb6f6",
+    "assets/inter-latin-ext-wght-normal-DO1Apj_S.woff2": "34b9c504cab7a73e37b746343a449132e56cf7b5481af2cb81dc74dcff25c956",
+    "assets/inter-latin-wght-normal-Dx4kXJAl.woff2": "3100e775e8616cd2611beecfa23a4263d7037586789b43f035236a2e6fbd4c62",
+    "assets/inter-vietnamese-wght-normal-CBcvBZtf.woff2": "5c66f9e07e90c6d4ac4922cc68d60de26c17b1858e677fb5e603fce3952b3ff2",
+    "assets/lexend-latin-ext-wght-normal-B6JQhE1e.woff2": "b5d815d42066da25e5894bdfe47a415e1f79ef436486e3f843b475806d2e613c",
+    "assets/lexend-latin-wght-normal-ci0D1wrL.woff2": "b7e7538f59bff1812841d7627f8e49e70fe86438f9f7b397a028c0d05301c874",
+    "assets/lexend-vietnamese-wght-normal-RvljkFvg.woff2": "aab0b318aab11e9f0bcd21ff9d2b0ff6ad7a3f061a071b53af670d4749d2cba2",
+    "assets/pages-NAzPoyO-.js": "503531be7e6509a9c358d0aed5f91accd3fbafa669edeca1ee78a7db4effb31d",
+    "assets/photoRemote-DwEb6J3S.js": "9fc2569a1203a61bf165af5fe3214ca02d1d83ed7789eef57ef569e6f0c4db63",
+    "index.html": "3e78878517b2b66deeed4628e10e929565abf64793d9b7e23a8e8879830686df"
+  }
+}

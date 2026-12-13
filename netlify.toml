@@ -10,6 +10,11 @@
   # Node 18 non riceve più aggiornamenti di sicurezza dal 2025: build e funzioni su Node 22
   NODE_VERSION = "22"
   AWS_LAMBDA_JS_RUNTIME = "nodejs22.x"
+  # La sezione alimentazione e allenamento si pubblica dalla cartella coaching-build/.
+  # Se la cartella manca la preparazione del sito si ferma (vedi scripts/build-coaching.js):
+  # meglio il sito di prima che un sito senza la sezione e senza il portale dei clienti.
+  # Solo se il sito deve davvero uscire SENZA la sezione, togliere il # dalla riga qui sotto:
+  # COACHING_OPTIONAL = "1"
 
 # ── Header di sicurezza per tutte le pagine ──────────────────────
 [[headers]]
@@ -26,6 +31,8 @@
     Referrer-Policy           = "strict-origin-when-cross-origin"
     Strict-Transport-Security = "max-age=31536000"
     Permissions-Policy        = "camera=(), microphone=(), geolocation=(), payment=()"
+    # Una pagina aperta da un altro sito non può tenere un filo con le nostre finestre
+    Cross-Origin-Opener-Policy = "same-origin"
 
 # Il portale cliente ha il token nell'URL (?t=...): non deve mai finire
 # nel Referer verso terzi né in cache condivise.
@@ -35,3 +42,85 @@
     Referrer-Policy = "no-referrer"
     Cache-Control   = "private, no-cache"
     X-Robots-Tag    = "noindex, nofollow"
+
+# ── Sezione alimentazione e allenamento: regole più strette ──────
+# La sezione non ha codice scritto dentro la pagina e non usa altri siti, tranne la
+# libreria di Supabase a versione fissa e il progetto Supabase di FitFlow. Qui sotto
+# si permette solo questo, così un eventuale codice estraneo non partirebbe e non
+# potrebbe mandare dati altrove.
+# - La versione della libreria (2.119.0) deve restare uguale a quella scritta in
+#   coaching-build/build.json («supabaseFile»): se cambia lì, va cambiata anche qui.
+# - Il progetto Supabase deve essere lo stesso di SUPABASE_URL (variabile di Netlify
+#   letta da /.netlify/functions/config) e di client.html.
+# - Se Netlify unisce questa regola a quella generale «/*», il browser le rispetta
+#   entrambe: vale comunque la più stretta, e la sezione funziona lo stesso.
+[[headers]]
+  for = "/coaching/*"
+  [headers.values]
+    Content-Security-Policy = "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/ https://unpkg.com/@supabase/supabase-js@2.119.0/; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://gnyakpvhbhzadqaggjba.supabase.co wss://gnyakpvhbhzadqaggjba.supabase.co; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+
+[[headers]]
+  for = "/coaching"
+  [headers.values]
+    Content-Security-Policy = "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/ https://unpkg.com/@supabase/supabase-js@2.119.0/; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://gnyakpvhbhzadqaggjba.supabase.co wss://gnyakpvhbhzadqaggjba.supabase.co; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+
+# I file compilati della sezione hanno un nome che cambia a ogni pubblicazione: lo
+# stesso nome ha sempre lo stesso contenuto, quindi il telefono può tenerli senza
+# ricontrollarli. Attenzione: dopo un ritorno a una pubblicazione vecchia, un file
+# chiesto mentre mancava potrebbe restare «non trovato» sul dispositivo. Per tornare
+# indietro meglio pubblicare di nuovo la versione buona (vedi le prove dopo la
+# pubblicazione).
+[[headers]]
+  for = "/coaching/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+# Anche il portale del cliente nella sezione alimentazione e allenamento ha il
+# codice personale nell'indirizzo (?t=...): stesse attenzioni di client.html.
+# Il portale aperto con il link parla solo con le funzioni di questo sito: niente
+# librerie esterne e niente collegamenti diretti a Supabase.
+# Due regole uguali: l'indirizzo arriva con e senza la barra finale.
+[[headers]]
+  for = "/coaching/portale"
+  [headers.values]
+    Referrer-Policy = "no-referrer"
+    Cache-Control   = "private, no-cache"
+    X-Robots-Tag    = "noindex, nofollow"
+    Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+
+[[headers]]
+  for = "/coaching/portale/"
+  [headers.values]
+    Referrer-Policy = "no-referrer"
+    Cache-Control   = "private, no-cache"
+    X-Robots-Tag    = "noindex, nofollow"
+    Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+
+# ── Sezione alimentazione e allenamento ──────────────────────────
+# È un'app a pagina unica pubblicata in dist/coaching/: i suoi indirizzi interni
+# (/coaching/clienti/…) non sono file. Netlify serve prima i file che esistono;
+# per tutto il resto risponde con la pagina della sezione, che poi mostra la
+# schermata giusta.
+#
+# Prima però c'è un'eccezione, per la cartella dei file compilati. I nomi in
+# /coaching/assets/ cambiano a ogni pubblicazione e online resta solo l'ultima:
+# una scheda rimasta aperta da prima può chiedere un file che non c'è più. Senza
+# questa regola riceverebbe la pagina della sezione con «200, tutto bene» al posto
+# del codice che aveva chiesto: una risposta sbagliata che il browser tiene per
+# buona. Con questa regola riceve un vero «non trovato» (404), e la sezione può
+# accorgersene e ricaricarsi.
+# - Vale solo per i file che NON esistono: senza «force» Netlify serve prima i
+#   file veri, quindi quelli dell'ultima pubblicazione arrivano come sempre.
+# - Deve restare PRIMA della regola generale qui sotto: vale la prima regola che
+#   corrisponde all'indirizzo.
+# - «to» è solo la pagina mostrata, insieme al 404, a chi aprisse a mano uno di
+#   questi indirizzi: si usa quella della sezione perché esiste di sicuro.
+[[redirects]]
+  from   = "/coaching/assets/*"
+  to     = "/coaching/index.html"
+  status = 404
+
+[[redirects]]
+  from   = "/coaching/*"
+  to     = "/coaching/index.html"
+  status = 200

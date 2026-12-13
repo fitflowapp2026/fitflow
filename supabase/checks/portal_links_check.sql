@@ -10,6 +10,13 @@
 -- In particolare le righe 3 e 4 devono dire 0 e le righe da 6 a 9 devono dire "SI".
 -- Se compare l'errore "relation public.client_portal_links does not exist"
 -- vuol dire che la migrazione non è stata ancora applicata.
+-- Le righe 2 e 4 contano solo i link attivi: i codici ritirati (dopo
+-- 20261202090000_client_portal_links_retire.sql: «Nuovo link», cliente
+-- eliminato) restano nella tabella apposta, perché nessun altro li prenda.
+-- Il controllo funziona sia prima sia dopo quella migrazione. Dopo, se la riga 3
+-- non torna a 0 nemmeno riallineando, nei dati ci sono codici già usati da un
+-- account eliminato (per esempio un backup ripristinato in un account nuovo):
+-- quei link non si possono riattivare, per quei clienti serve un «Nuovo link».
 --
 -- Se le righe 3 o 4 non dicono 0, per riallineare (scrive solo nella tabella
 -- dei link, mai nei dati dei trainer) eseguire:
@@ -33,7 +40,7 @@ from (
          ''::text as atteso
   union all
   select 2, 'Link registrati nella tabella',
-         (select count(*) from public.client_portal_links)::text,
+         (select count(*) from public.client_portal_links l where to_jsonb(l) ->> 'retired_at' is null)::text,
          'uguale alla riga 1'
   union all
   select 3, 'Codici presenti nei dati ma assenti dalla tabella',
@@ -43,7 +50,8 @@ from (
   union all
   select 4, 'Link della tabella senza un cliente corrispondente',
          (select count(*) from public.client_portal_links l
-           where not exists (select 1 from nei_dati d where d.token = l.token and d.user_id = l.user_id))::text,
+           where to_jsonb(l) ->> 'retired_at' is null
+             and not exists (select 1 from nei_dati d where d.token = l.token and d.user_id = l.user_id))::text,
          '0'
   union all
   select 5, 'Codici usati da più di un trainer',

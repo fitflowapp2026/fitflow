@@ -20,7 +20,10 @@ function getTimeZone() {
   return process.env.FITFLOW_TIME_ZONE || 'Europe/Rome';
 }
 
-function buildAuthUrl({ uid, returnTo }) {
+// `nh` è l'impronta del codice lasciato nel browser che ha chiesto il collegamento (vedi
+// _lib/utils.js, «Collegamento a Google»): va firmata dentro lo state.
+function buildAuthUrl({ uid, returnTo, nh }) {
+  if (typeof nh !== 'string' || !nh) throw new Error('Impronta del browser mancante');
   const params = new URLSearchParams({
     client_id: getEnv('GOOGLE_CLIENT_ID'),
     redirect_uri: getRedirectUri(),
@@ -29,7 +32,7 @@ function buildAuthUrl({ uid, returnTo }) {
     prompt: 'consent',
     include_granted_scopes: 'true',
     scope: GOOGLE_SCOPE,
-    state: signState({ uid, returnTo, ts: Date.now(), nonce: crypto.randomBytes(10).toString('hex') })
+    state: signState({ uid, returnTo, ts: Date.now(), nh })
   });
   return `${GOOGLE_AUTH_URL}?${params.toString()}`;
 }

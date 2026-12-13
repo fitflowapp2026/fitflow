@@ -14,6 +14,9 @@ process.env.GOOGLE_TOKEN_ENCRYPTION_KEY = 'enc-key';
 process.env.GOOGLE_OAUTH_STATE_SECRET = 'state-secret';
 
 const { encryptRefreshToken } = fn('_lib/google-calendar.js');
+// Quando Storage non risponde bene le funzioni riprovano dopo una breve attesa: nelle prove dura un attimo
+const storageLib = fn('_lib/coaching-storage.js');
+if (storageLib._internal) storageLib._internal.timing.waits = [1, 1];
 const connection = {
   user_id: 'u1', is_connected: true, calendar_id: 'cal1', calendar_name: 'FitFlow Clienti',
   google_email: 'x@test', ...encryptRefreshToken('refresh-1')
@@ -79,6 +82,16 @@ const quiet = console.error; console.error = () => {};
   }
   assert.ok(!r.body.includes('SEGRETO'), 'nessun dettaglio interno nella risposta');
 
+  // Una richiesta il cui corpo non è un oggetto (null, un numero, un testo, un elenco) vale
+  // come una richiesta vuota: nessuna funzione va in errore leggendo i suoi campi
+  const { parseJsonBody } = fn('_lib/utils.js');
+  for (const raw of ['null', '42', '"testo"', '[1,2]', 'true', '{rotto', '']) {
+    assert.deepStrictEqual(parseJsonBody({ body: raw }), {}, 'corpo: ' + raw);
+  }
+  assert.deepStrictEqual(parseJsonBody({ body: '{"a":{"b":1}}' }), { a: { b: 1 } });
+  r = await sync({ ...ev('POST'), body: 'null' });
+  assert.deepStrictEqual([r.statusCode, JSON.parse(r.body)], [400, { error: 'Lesson mancante' }], 'corpo «null»: richiesta rifiutata, non errore del server');
+
   const replay = fn('google-replay-sync.js').handler;
   r = await replay(ev('POST', { lessons: [lesson, { ...lesson, id: 'l2', googleEventId: 'ev1' }] }));
   let b = JSON.parse(r.body);
@@ -123,15 +136,85 @@ const quiet = console.error; console.error = () => {};
   const payload = JSON.parse(Buffer.from(state.split('.')[0], 'base64url').toString());
   assert.strictEqual(payload.returnTo, 'https://site.test', 'returnTo esterno rifiutato');
 
+  // ── Collegamento a Google: vale solo nel browser che lo ha chiesto ──
+  {
+    const callback = fn('google-auth-callback.js').handler;
+    const { GOOGLE_STATE_COOKIE } = fn('_lib/utils.js');
+    // l'indirizzo del sito viene dalla configurazione, mai dalle intestazioni della richiesta
+    r = await start({ ...ev('POST', { returnTo: 'https://evil.test/app.html' }), headers: { authorization: 'Bearer good', host: 'evil.test', 'x-forwarded-host': 'evil.test' } });
+    const forged = JSON.parse(Buffer.from(new URL(JSON.parse(r.body).url).searchParams.get('state').split('.')[0], 'base64url').toString());
+    assert.strictEqual(forged.returnTo, 'https://site.test', 'un host scritto da chi chiama non cambia l\'indirizzo di ritorno');
+
+    r = await start(ev('POST', { returnTo: 'https://site.test/app.html?x=1' }));
+    const cookie = r.headers['Set-Cookie'];
+    assert.ok(cookie, 'google-auth-start lascia un biscotto nel browser');
+    assert.match(cookie, new RegExp(`^${GOOGLE_STATE_COOKIE}=[A-Za-z0-9_-]{40,}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=900$`));
+    const nonce = cookie.split(';')[0].split('=')[1];
+    const goodState = new URL(JSON.parse(r.body).url).searchParams.get('state');
+    const signed = JSON.parse(Buffer.from(goodState.split('.')[0], 'base64url').toString());
+    assert.strictEqual(signed.uid, 'u1');
+    assert.strictEqual(signed.returnTo, 'https://site.test/app.html');
+    assert.ok(!JSON.stringify(signed).includes(nonce), 'nello state c\'è solo l\'impronta del codice, non il codice');
+    assert.ok(!('nonce' in signed), 'il vecchio codice mai controllato non c\'è più');
+
+    const upserts = () => calls.filter(c => c === 'POST https://db.test/rest/v1/google_calendar_connections').length;
+    const back = (stateValue, cookieHeader, extra = {}) => callback({
+      httpMethod: 'GET',
+      headers: { host: 'site.test', ...(cookieHeader === undefined ? {} : { cookie: cookieHeader }) },
+      queryStringParameters: { state: stateValue, code: 'codice-google', ...extra }
+    });
+    const flag = res => { const u = new URL(res.headers.Location); return [u.origin + u.pathname, u.searchParams.get('google'), u.searchParams.get('reason')]; };
+    const cleared = res => assert.strictEqual(res.headers['Set-Cookie'], `${GOOGLE_STATE_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`, 'ogni risposta toglie il biscotto');
+    connected = true;   // il collegamento esistente ha già un token: lo scambio del codice basta
+
+    // Link di consenso dell'account u1 completato in un ALTRO browser (senza biscotto, o con
+    // un biscotto diverso): non si collega nulla e non si parla nemmeno con Google
+    for (const other of [undefined, '', `${GOOGLE_STATE_COOKIE}=altro-codice-qualsiasi`, `x=1; ${GOOGLE_STATE_COOKIE}=${nonce}x`]) {
+      const before = upserts();
+      const googleBefore = calls.filter(c => c.startsWith('POST https://oauth2.googleapis.com')).length;
+      const res = await back(goodState, other);
+      assert.strictEqual(res.statusCode, 302);
+      assert.deepStrictEqual(flag(res), ['https://site.test/app.html', 'error', 'state_mismatch'], 'browser diverso: ' + other);
+      assert.strictEqual(upserts(), before, 'nessun collegamento salvato: ' + other);
+      assert.strictEqual(calls.filter(c => c.startsWith('POST https://oauth2.googleapis.com')).length, googleBefore, 'il codice di Google non viene nemmeno scambiato');
+      cleared(res);
+    }
+    // uno state firmato prima di questa correzione (senza impronta) non vale più
+    const { signState } = fn('_lib/utils.js');
+    const oldState = signState({ uid: 'u1', returnTo: 'https://site.test/app.html', ts: Date.now(), nonce: 'abc' });
+    assert.deepStrictEqual(flag(await back(oldState, `${GOOGLE_STATE_COOKIE}=${nonce}`)), ['https://site.test/app.html', 'error', 'state_mismatch']);
+
+    // Lo stesso browser (biscotto giusto, anche insieme ad altri): collegato
+    const before = upserts();
+    const ok = await back(goodState, `altro=1; ${GOOGLE_STATE_COOKIE}=${nonce}; ancora=2`);
+    assert.deepStrictEqual(flag(ok), ['https://site.test/app.html', 'connected', null]);
+    assert.strictEqual(upserts(), before + 1, 'collegamento salvato una volta');
+    cleared(ok);
+
+    // Google risponde con un errore, o lo state non è valido: si torna all'app del sito
+    // configurato (mai a un indirizzo preso dalle intestazioni), e il biscotto si toglie
+    const denied = await callback({ httpMethod: 'GET', headers: { host: 'evil.test', 'x-forwarded-host': 'evil.test' }, queryStringParameters: { error: 'access_denied' } });
+    assert.deepStrictEqual(flag(denied), ['https://site.test/app.html', 'error', 'access_denied']);
+    cleared(denied);
+    const broken = await callback({ httpMethod: 'GET', headers: { host: 'evil.test', 'x-forwarded-host': 'evil.test', cookie: `${GOOGLE_STATE_COOKIE}=${nonce}` }, queryStringParameters: { state: 'rotto.rotto', code: 'c' } });
+    assert.deepStrictEqual(flag(broken), ['https://site.test/app.html', 'error', 'callback_failed']);
+    cleared(broken);
+    connected = false;
+  }
+
   // ── Eliminazione dell'account ──────────────────────────────────────
   // Database finto con due trainer (Anna e Bruno): chi chiama elimina solo se stesso.
   {
     const A = '11111111-1111-4111-8111-111111111111';
     const B = '22222222-2222-4222-8222-222222222222';
     const tokens = { 'token-anna': A, 'token-bruno': B, 'token-strano': 'u1' };
-    let db, revoked, log;
+    let db, revoked, log, storage;
     let failOn = '';          // nome del passaggio che deve rispondere con un errore
     let googleAnswer = 'ok';  // 'ok' | 'gia-revocato' | 'errore'
+    let onRequest = null;     // riceve ogni richiesta («METODO /percorso?filtri») prima che venga servita
+    let slowStorage = false;  // true = Storage risponde dopo un attimo, così le richieste insieme si vedono
+    let flying = 0;           // richieste a Storage in corso in questo momento…
+    let flyingMax = 0;        // …e il massimo raggiunto
     const reset = () => {
       db = {
         users: new Map([[A, 'anna@test'], [B, 'bruno@test'], ['u1', 'x@test']]),
@@ -146,7 +229,24 @@ const quiet = console.error; console.error = () => {};
       log = [];
       failOn = '';
       googleAnswer = 'ok';
+      onRequest = null;
+      slowStorage = false;
+      flying = 0;
+      flyingMax = 0;
+      // Sezione alimentazione e allenamento: di partenza NON è installata (niente tabelle, niente cartella foto)
+      storage = { bucket: false, keep: '', files: new Set() };
     };
+    // La sezione installata e usata da tutti e due i trainer: schede, accessi dei clienti e foto dei check-in
+    const COACHING = ['coaching_client_consent', 'coaching_client_access', 'coaching_docs', 'coaching_access'];
+    const installCoaching = () => {
+      db.coaching_access = [{ user_id: A }, { user_id: B }];
+      db.coaching_docs = [{ user_id: A, doc: 'base' }, { user_id: A, doc: 'client:c1' }, { user_id: A, doc: 'log:c1' }, { user_id: B, doc: 'base' }];
+      db.coaching_client_access = [{ user_id: A, client_id: 'c1' }, { user_id: A, client_id: 'c2' }, { user_id: B, client_id: 'c9' }];
+      db.coaching_client_consent = [{ user_id: A, client_id: 'c1' }, { user_id: B, client_id: 'c9' }];
+      storage = { bucket: true, keep: '', files: new Set([`${A}/c1/p1-full`, `${A}/c1/p1-thumb`, `${A}/c1/p2-full`, `${A}/c2/p3-full`, `${B}/c9/p4-full`, `${B}/c9/p4-thumb`]) };
+    };
+    const coachingOf = id => COACHING.map(t => db[t].filter(r => r.user_id === id).length);
+    const photosOf = id => [...storage.files].filter(file => file.startsWith(`${id}/`)).length;
     const rowsOf = id => ['user_app_state', 'client_messages', 'google_calendar_connections'].map(t => db[t].filter(r => r.user_id === id).length);
     const brunoIntatto = () => {
       assert.deepStrictEqual(rowsOf(B), [1, 1, 1], 'i dati di un altro trainer non si toccano');
@@ -166,6 +266,12 @@ const quiet = console.error; console.error = () => {};
       const u = new URL(String(url));
       calls.push(`${method} ${u.origin}${u.pathname}`);
       log.push(`${method} ${u.pathname}${u.search}`);
+      if (onRequest) onRequest(`${method} ${u.pathname}${u.search}`);
+      if (slowStorage && u.pathname.startsWith('/storage/')) {
+        flyingMax = Math.max(flyingMax, ++flying);
+        await new Promise(resolve => setImmediate(resolve));
+        flying--;
+      }
       const headers = opts.headers || {};
       if (u.pathname === '/auth/v1/user') {
         const id = tokens[String(headers.Authorization || '').replace('Bearer ', '')];
@@ -181,13 +287,47 @@ const quiet = console.error; console.error = () => {};
       // Da qui in poi tutto deve arrivare con la chiave di servizio
       assert.strictEqual(headers.apikey, 'service-key', 'chiave di servizio mancante: ' + method + ' ' + u.pathname);
       assert.strictEqual(headers.Authorization, 'Bearer service-key');
+      // Finto archivio delle foto (Storage): elenco di una cartella ed eliminazione di più file
+      if (u.pathname === '/storage/v1/object/list/coaching-photos' && method === 'POST') {
+        if (failOn === 'elenco-foto') return res(500, { message: 'SEGRETO' });
+        if (!storage.bucket) return res(400, { statusCode: '404', error: 'Bucket not found', message: 'Bucket not found' });
+        const { prefix, limit, offset } = JSON.parse(opts.body);
+        assert.ok(typeof prefix === 'string' && prefix !== '' && limit >= 1 && limit <= 1000, 'elenco chiesto per una cartella precisa');
+        const dir = prefix.endsWith('/') ? prefix : `${prefix}/`;
+        const names = new Map();   // nome → è un file? (le cartelle esistono solo finché contengono file)
+        for (const file of storage.files) {
+          if (!file.startsWith(dir)) continue;
+          const rest = file.slice(dir.length);
+          const cut = rest.indexOf('/');
+          if (cut < 0) names.set(rest, true);
+          else if (!names.has(rest.slice(0, cut))) names.set(rest.slice(0, cut), false);
+        }
+        const entries = [...names].sort(([a], [b]) => (a < b ? -1 : 1)).slice(offset || 0, (offset || 0) + limit)
+          .map(([name, file]) => (file ? { name, id: `id-${name}`, metadata: { size: 10, mimetype: 'image/webp' } } : { name, id: null, metadata: null }));
+        return res(200, entries);
+      }
+      if (u.pathname === '/storage/v1/object/coaching-photos' && method === 'DELETE') {
+        if (failOn === 'foto') return res(500, { message: 'SEGRETO' });
+        const { prefixes } = JSON.parse(opts.body);
+        assert.ok(Array.isArray(prefixes) && prefixes.length >= 1 && prefixes.length <= 1000, 'da 1 a 1000 file per richiesta');
+        const removed = [];
+        for (const name of prefixes) if (name !== storage.keep && storage.files.delete(name)) removed.push({ name });
+        return res(200, removed);
+      }
       if (u.pathname.startsWith('/rest/v1/')) {
         const table = u.pathname.slice('/rest/v1/'.length);
+        // Sezione non installata: l'archivio vero risponde così per una tabella che non esiste
+        if (table.startsWith('coaching_') && !Array.isArray(db[table])) {
+          return res(404, { code: 'PGRST205', details: null, hint: null, message: `Could not find the table 'public.${table}' in the schema cache` });
+        }
         assert.ok(Array.isArray(db[table]), 'tabella non prevista: ' + table);
         // Come nel database vero: una richiesta senza filtro riguarda TUTTE le righe
         const filter = u.searchParams.get('user_id');
         const match = row => filter === null || filter === `eq.${row.user_id}`;
-        if (method === 'GET') return failOn === 'lettura' ? res(500, { message: 'SEGRETO' }) : res(200, db[table].filter(match));
+        if (method === 'GET') {
+          if (failOn === 'lettura' || (failOn === 'lettura-coaching' && table.startsWith('coaching_'))) return res(500, { message: 'SEGRETO' });
+          return res(200, db[table].filter(match));
+        }
         if (method === 'DELETE') {
           if (failOn === table) return res(500, { message: 'permission denied SEGRETO' });
           db[table] = db[table].filter(row => !match(row));
@@ -330,6 +470,207 @@ const quiet = console.error; console.error = () => {};
     assert.strictEqual(r.statusCode, 200);
     assert.ok(!db.users.has(A));
     brunoIntatto();
+
+    // ── Sezione alimentazione e allenamento ──
+    // Negli esempi qui sopra la sezione non è installata: l'eliminazione è quella di sempre
+    // e Storage non viene nemmeno interpellato.
+    assert.ok(!calls.some(line => line.includes('/storage/')), 'senza la sezione non si tocca Storage');
+
+    // Sezione installata, ma questo trainer non l'ha mai usata: come sopra
+    reset();
+    installCoaching();
+    for (const table of COACHING) db[table] = db[table].filter(row => row.user_id !== A);
+    for (const file of [...storage.files]) if (file.startsWith(`${A}/`)) storage.files.delete(file);
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200);
+    assert.ok(!db.users.has(A));
+    assert.ok(!log.some(line => line.includes('/storage/')), 'chi non usa la sezione non passa da Storage');
+    assert.strictEqual(log.filter(line => line.startsWith('DELETE')).length, 4, 'le stesse quattro eliminazioni di sempre');
+    assert.deepStrictEqual([coachingOf(B), photosOf(B)], [[1, 1, 1, 1], 2]);
+
+    // Trainer che usa la sezione: spariscono le foto dei check-in dei suoi clienti e le sue righe
+    reset();
+    installCoaching();
+    {
+      let photosAtFirstRow = null;   // quante foto restavano quando è partita la prima eliminazione di righe della sezione
+      onRequest = line => { if (photosAtFirstRow === null && line.startsWith('DELETE /rest/v1/coaching_')) photosAtFirstRow = photosOf(A); };
+      r = await del(ev('POST', conferma, 'token-anna'));
+      assert.strictEqual(r.statusCode, 200);
+      assert.deepStrictEqual(JSON.parse(r.body), { ok: true, googleRevoked: true });
+      assert.strictEqual(photosOf(A), 0, 'nessuna foto dei suoi clienti resta in archivio');
+      assert.deepStrictEqual(coachingOf(A), [0, 0, 0, 0], 'consensi e accessi dei clienti, schede e attivazione eliminati');
+      assert.ok(!db.users.has(A));
+      assert.deepStrictEqual([coachingOf(B), photosOf(B)], [[1, 1, 1, 1], 2], 'foto e dati di un altro trainer non si toccano');
+      brunoIntatto();
+      const at = text => log.findIndex(line => line.startsWith(text));
+      const storageAt = log.map((line, index) => (line.includes('/storage/') ? index : -1)).filter(index => index >= 0);
+      assert.ok(storageAt.length >= 2, 'le foto passano da Storage');
+      assert.ok(at('DELETE /rest/v1/user_app_state') < storageAt[0], 'prima smettono di valere i link dei clienti, poi si svuotano le foto');
+      assert.ok(log.findIndex(line => line.startsWith('GET /rest/v1/coaching_')) < at('DELETE'), 'se il trainer usa la sezione lo si guarda prima di eliminare qualsiasi cosa');
+      assert.strictEqual(photosAtFirstRow, 0, 'le righe della sezione si tolgono solo a foto eliminate');
+      assert.deepStrictEqual(
+        log.filter(line => line.startsWith('DELETE /rest/v1/coaching_')),
+        ['coaching_client_access', 'coaching_docs', 'coaching_access', 'coaching_client_consent'].map(table => `DELETE /rest/v1/${table}?user_id=eq.${A}`),
+        "anche queste eliminazioni sono filtrate sull'utente; le registrazioni dei consensi per ultime"
+      );
+      const lastStorage = storageAt[storageAt.length - 1];
+      assert.ok(
+        lastStorage > at('DELETE /rest/v1/coaching_access') && lastStorage < at('DELETE /rest/v1/coaching_client_consent'),
+        'la cartella delle foto viene riletta alla fine, prima di togliere i consensi e l\'account'
+      );
+      assert.strictEqual(at('DELETE /auth/'), log.length - 1, "l'account di accesso per ultimo");
+    }
+
+    // Basta l'accesso di un cliente (senza schede) perché le foto vengano cercate
+    reset();
+    installCoaching();
+    db.coaching_docs = db.coaching_docs.filter(row => row.user_id !== A);
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200);
+    assert.strictEqual(photosOf(A), 0);
+
+    // Tante foto: tutte eliminate, al massimo 1000 per richiesta (lo controlla l'archivio finto)
+    reset();
+    installCoaching();
+    for (let i = 0; i < 2300; i++) storage.files.add(`${A}/c1/foto${String(i).padStart(5, '0')}-full`);
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200);
+    assert.strictEqual(photosOf(A), 0, 'anche oltre le 1000 foto');
+    assert.strictEqual(photosOf(B), 2);
+
+    // Storage non risponde mentre si eliminano le foto: l'account resta e si può riprovare
+    for (const guasto of ['foto', 'elenco-foto']) {
+      reset();
+      installCoaching();
+      failOn = guasto;
+      r = await del(ev('POST', conferma, 'token-anna'));
+      assert.strictEqual(r.statusCode, 500, guasto);
+      assert.deepStrictEqual(JSON.parse(r.body), { error: 'Eliminazione account non completata' });
+      assert.ok(!r.body.includes('SEGRETO') && !r.body.includes('coaching'), 'nessun dettaglio interno nella risposta');
+      assert.ok(db.users.has(A), "l'account esiste ancora");
+      assert.ok(!log.some(line => line.startsWith('DELETE /auth/') || line.startsWith('DELETE /rest/v1/coaching_')));
+      assert.deepStrictEqual(coachingOf(A), [1, 2, 3, 1], 'le righe della sezione restano: sono loro a far ricercare le foto al prossimo tentativo');
+      assert.strictEqual(photosOf(A), 4);
+      failOn = '';
+      r = await del(ev('POST', conferma, 'token-anna'));
+      assert.strictEqual(r.statusCode, 200, 'ripetendo la richiesta si completa');
+      assert.deepStrictEqual([photosOf(A), coachingOf(A), db.users.has(A)], [0, [0, 0, 0, 0], false]);
+      assert.strictEqual(photosOf(B), 2);
+    }
+
+    // Una foto che Storage non elimina: non si fa finta di nulla
+    reset();
+    installCoaching();
+    storage.keep = `${A}/c2/p3-full`;
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 500, 'una foto rimasta ferma tutto');
+    assert.ok(db.users.has(A));
+    assert.deepStrictEqual([photosOf(A), coachingOf(A)], [1, [1, 2, 3, 1]]);
+    storage.keep = '';
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200);
+    assert.strictEqual(photosOf(A), 0);
+
+    // L'archivio non risponde quando si chiede se il trainer usa la sezione: ci si ferma
+    // PRIMA di aver tolto qualsiasi cosa («non lo so» non vuol dire «non la usa»)
+    reset();
+    installCoaching();
+    failOn = 'lettura-coaching';
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 500);
+    assert.deepStrictEqual(JSON.parse(r.body), { error: 'Eliminazione account non completata' });
+    assert.ok(!r.body.includes('SEGRETO'));
+    assert.ok(db.users.has(A));
+    assert.strictEqual(photosOf(A), 4);
+    assert.deepStrictEqual(coachingOf(A), [1, 2, 3, 1]);
+    nessunaEliminazione();
+    failOn = '';
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200, 'ripetendo la richiesta si completa');
+    assert.deepStrictEqual([photosOf(A), db.users.has(A)], [0, false]);
+
+    // Tabelle presenti ma cartella delle foto mai creata: non c'è nulla da svuotare
+    reset();
+    installCoaching();
+    storage = { bucket: false, keep: '', files: new Set() };
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200);
+    assert.deepStrictEqual([coachingOf(A), db.users.has(A)], [[0, 0, 0, 0], false]);
+
+    // Sezione installata solo in parte (qui manca la tabella dei consensi): chi l'ha usata
+    // riesce comunque a eliminare l'account, e le sue foto spariscono
+    for (const missing of COACHING) {
+      reset();
+      installCoaching();
+      delete db[missing];
+      r = await del(ev('POST', conferma, 'token-anna'));
+      assert.strictEqual(r.statusCode, 200, 'manca ' + missing);
+      assert.ok(!db.users.has(A), 'manca ' + missing);
+      assert.strictEqual(photosOf(A), 0, 'manca ' + missing + ': le foto vengono cercate lo stesso');
+      for (const table of COACHING) if (table !== missing) assert.strictEqual(db[table].filter(row => row.user_id === A).length, 0, table);
+      assert.strictEqual(photosOf(B), 2);
+    }
+
+    // Basta una riga in una qualsiasi delle tabelle della sezione perché le foto vengano cercate:
+    // solo la registrazione di un consenso, o solo l'attivazione
+    for (const only of ['coaching_client_consent', 'coaching_access']) {
+      reset();
+      installCoaching();
+      for (const table of COACHING) if (table !== only) db[table] = db[table].filter(row => row.user_id !== A);
+      r = await del(ev('POST', conferma, 'token-anna'));
+      assert.strictEqual(r.statusCode, 200);
+      assert.deepStrictEqual([photosOf(A), coachingOf(A), db.users.has(A)], [0, [0, 0, 0, 0], false], 'resta solo ' + only);
+      assert.strictEqual(photosOf(B), 2);
+    }
+
+    // Una foto consegnata da un cliente mentre l'eliminazione è in corso (il caricamento era
+    // già partito): la cartella viene riletta alla fine, e la foto non resta in archivio
+    reset();
+    installCoaching();
+    onRequest = line => { if (line.startsWith('DELETE /rest/v1/coaching_docs')) storage.files.add(`${A}/c1/arrivata-tardi-full`); };
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200);
+    assert.deepStrictEqual([photosOf(A), db.users.has(A)], [0, false], 'nemmeno la foto arrivata dopo il primo svuotamento');
+
+    // …e se proprio quella rilettura non riesce, l'account resta e ripetendo la richiesta le
+    // foto vengono cercate di nuovo (le registrazioni dei consensi sono ancora lì a dirlo)
+    reset();
+    installCoaching();
+    onRequest = line => {
+      if (line.startsWith('DELETE /rest/v1/coaching_access')) { storage.files.add(`${A}/c1/arrivata-tardi-full`); failOn = 'elenco-foto'; }
+    };
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 500);
+    assert.ok(db.users.has(A), "l'account esiste ancora");
+    assert.deepStrictEqual([coachingOf(A), photosOf(A)], [[1, 0, 0, 0], 1], 'restano i consensi e la foto arrivata tardi');
+    onRequest = null;
+    failOn = '';
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200, 'ripetendo la richiesta si completa');
+    assert.deepStrictEqual([photosOf(A), coachingOf(A), db.users.has(A)], [0, [0, 0, 0, 0], false]);
+
+    // Un guasto di un momento di Storage (errore, troppe richieste) non ferma l'eliminazione:
+    // la stessa richiesta a Storage viene ripetuta
+    for (const guasto of ['elenco-foto', 'foto']) {
+      reset();
+      installCoaching();
+      let hiccups = 2;
+      onRequest = line => { if (line.includes('/storage/')) failOn = hiccups-- > 0 ? guasto : ''; };
+      r = await del(ev('POST', conferma, 'token-anna'));
+      assert.strictEqual(r.statusCode, 200, guasto);
+      assert.deepStrictEqual([photosOf(A), coachingOf(A), db.users.has(A), photosOf(B)], [0, [0, 0, 0, 0], false, 2], guasto);
+    }
+
+    // Tanti clienti con foto: le cartelle si svuotano a gruppi (non una per volta: con tanti
+    // clienti non si finirebbe in tempo; non tutte insieme: sarebbero troppe richieste)
+    reset();
+    installCoaching();
+    for (let i = 0; i < 60; i++) storage.files.add(`${A}/cliente-${i}/foto-full`);
+    slowStorage = true;
+    r = await del(ev('POST', conferma, 'token-anna'));
+    assert.strictEqual(r.statusCode, 200);
+    assert.deepStrictEqual([photosOf(A), photosOf(B), db.users.has(A)], [0, 2, false]);
+    assert.ok(flyingMax > 1 && flyingMax <= 6, `fino a ${flyingMax} richieste a Storage insieme`);
 
     global.fetch = previousFetch;
   }

@@ -33,7 +33,7 @@
 -- Finché la funzione nuova non è pubblicata, quella attuale continua a lavorare
 -- come sempre: la tabella viene compilata ma nessuno la usa ancora.
 --
--- Si può eseguire più volte senza danni.
+-- SUPERATA da 20261202090000_client_portal_links_retire.sql: non rieseguire dopo la migrazione di ritiro.
 -- Per tornare indietro: sezione ROLLBACK in fondo.
 -- ════════════════════════════════════════════════════════════════════
 
@@ -215,9 +215,10 @@ $$;
 
 -- ════════════════════════════════════════════════════════════════════
 -- ROLLBACK (non eseguire, solo per riferimento). Riporta il database a com'era
--- prima di questa migrazione. I dati dei trainer non vengono toccati e i link
--- dei clienti continuano a funzionare: senza la tabella la funzione client-portal
--- torna da sola alla ricerca di prima, quindi non serve ripubblicarla.
+-- prima di questa migrazione. I dati dei trainer non vengono toccati, ma senza la
+-- tabella i link del portale smettono di funzionare: la funzione client-portal
+-- (dalla versione che controlla il trainer dei messaggi) risponde «Errore database»
+-- e non cerca più il codice nei dati di tutti i trainer.
 --
 --   drop trigger if exists trg_user_app_state_portal_links on public.user_app_state;
 --   drop function if exists public.user_app_state_sync_portal_links();

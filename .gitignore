@@ -6,6 +6,11 @@ node_modules/
 # Cartella pubblicata da Netlify (creata da scripts/make-dist.js)
 dist/
 
+# Cartelle provvisorie di scripts/build-coaching.js: esistono solo mentre aggiorna
+# coaching-build/ (che invece VA salvata in git, per intero)
+coaching-build.nuova/
+coaching-build.di-prima/
+
 # Supabase CLI (contiene ID progetto e URL del database)
 supabase/.temp/
 

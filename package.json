@@ -5,7 +5,7 @@
   "scripts": {
     "build": "node scripts/make-dist.js",
     "dev": "node scripts/make-dist.js && node scripts/dev-server.js",
-    "test": "node tests/funzioni-netlify.test.js && node tests/portale-cliente.test.mjs && node tests/logica-app.test.js && node tests/avvio-app.test.js"
+    "test": "node tests/funzioni-netlify.test.js && node tests/portale-cliente.test.mjs && node tests/portale-html.test.js && node tests/logica-app.test.js && node tests/avvio-app.test.js && node tests/portale-coaching.test.js && node tests/sezione-coaching.test.js"
   },
   "engines": {
     "node": ">=22"

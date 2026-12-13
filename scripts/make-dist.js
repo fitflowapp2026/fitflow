@@ -78,3 +78,6 @@ fs.writeFileSync(
 );
 
 console.log(`✓  dist/ pronta — ${files.size} file pubblici (versione ${buildId})`);
+
+// Sezione alimentazione e allenamento: è un progetto a parte, preparato dentro dist/coaching/
+require('./build-coaching').buildCoaching(DIST);

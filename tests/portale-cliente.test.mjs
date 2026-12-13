@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = process.argv[2] || path.join(here, '..');
 let src = fs.readFileSync(path.join(root, 'supabase/functions/client-portal/index.ts'), 'utf8');
-const importLine = "import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'";
+const importLine = "import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.119.0'";
 assert.ok(src.includes(importLine), 'riga di import non trovata');
 src = src.replace(importLine, 'const createClient = (globalThis as any).__createClient');
 // copia temporanea fuori dal progetto, con l'import del client Supabase sostituito da quello finto
@@ -158,7 +158,9 @@ test('get_data restituisce solo i dati di quel cliente, senza campi privati', as
   assert.strictEqual(r.data.plan.id, 'pA', 'il portale sa qual è il percorso in corso');
   assert.strictEqual(r.data.lessons[0].planId, 'pA', 'e a quale percorso appartiene ogni lezione');
   const text = JSON.stringify(r.data);
-  ['SEGRETO', 'PRIVATA', 'Bruno', 'Carla', 'lB1', 'lC1', 'shareToken', TOKEN_B, 'paymentStatus'].forEach(x => assert.ok(!text.includes(x), 'trapela: ' + x));
+  ['SEGRETO', 'PRIVATA', 'Bruno', 'Carla', 'lB1', 'lC1', 'shareToken', TOKEN_B, 'paymentStatus', 'anna@example.com', 'totalPrice', 'lastName', 'email'].forEach(x => assert.ok(!text.includes(x), 'trapela: ' + x));
+  assert.deepStrictEqual(r.data.client, { name: 'Anna Rossi', firstName: 'Anna' }, 'del cliente arrivano solo i nomi che il portale mostra');
+  assert.deepStrictEqual(r.data.plan, { id: 'pA', startDate: '2026-11-01' }, 'del percorso solo quale è e da quando');
   // lezioni bonus e riportate fanno parte del totale mostrato al cliente
   Object.assign(db.states[0].app_data.plans[0], { bonusLessons: 2, carryOverLessons: 1 });
   const bonus = await call({ token: TOKEN_A, action: 'get_data' });
@@ -203,8 +205,8 @@ test('limite di invii per link, senza bloccare gli altri clienti', async () => {
 });
 
 test('lettura e consegna segnano solo i messaggi del trainer di quel link', async () => {
-  db.messages.push({ id: 't1', client_token: TOKEN_A, sender: 'trainer', text: 'risposta', read: false, delivered_at: null, created_at: new Date().toISOString() });
-  db.messages.push({ id: 't2', client_token: TOKEN_B, sender: 'trainer', text: 'altra', read: false, delivered_at: null, created_at: new Date().toISOString() });
+  db.messages.push({ id: 't1', user_id: 'trainer1', client_token: TOKEN_A, sender: 'trainer', text: 'risposta', read: false, delivered_at: null, created_at: new Date().toISOString() });
+  db.messages.push({ id: 't2', user_id: 'trainer1', client_token: TOKEN_B, sender: 'trainer', text: 'altra', read: false, delivered_at: null, created_at: new Date().toISOString() });
   await call({ token: TOKEN_A, action: 'mark_delivered' });
   assert.ok(db.messages.find(m => m.id === 't1').delivered_at);
   assert.strictEqual(db.messages.find(m => m.id === 't2').delivered_at, null);
@@ -273,35 +275,107 @@ test('se i dati del trainer non si riescono a leggere il portale dice errore, no
   assert.strictEqual(db.lookups + db.scans, 0, 'niente ricerche di riserva: la tabella dei link aveva risposto');
 });
 
-test('se la tabella dei link non risponde si usa la ricerca di prima, con lo stesso risultato', async () => {
+test('se la tabella dei link non risponde il portale dice errore e non cerca il codice nei dati di tutti i trainer', async () => {
   db.linksBroken = true;
   const quiet = console.error; console.error = () => {};
   try {
     const before = db.messages.length;
-    const r = await call({ token: TOKEN_C, action: 'get_data' });
-    assert.deepStrictEqual(r.data.lessons.map(l => l.id), ['lC1']);
-    assert.ok(!JSON.stringify(r.data).includes('Anna'), 'solo i dati di quel cliente');
-    assert.deepStrictEqual([db.lookups, db.scans], [1, 0], 'ricerca dentro i dati, senza scansione completa');
-    assert.deepStrictEqual(db.loadedUsers, []);
-    // anche con la riserva: codice inesistente respinto, lezioni altrui non toccabili
-    assert.strictEqual((await call({ token: 'zzzzzzzzzzzzzzzzzzzzzzzz', action: 'get_data' })).status, 404);
-    assert.strictEqual((await call({ token: TOKEN_C, action: 'cancel_request', payload: { lessonId: 'lA1' } })).status, 404, 'lezione di un altro trainer');
-    assert.strictEqual(db.messages.length, before);
-    assert.deepStrictEqual((await call({ token: TOKEN_C, action: 'send_message', payload: { text: 'con la riserva' } })).data, { ok: true });
-    assert.deepStrictEqual([db.messages.at(-1).user_id, db.messages.at(-1).client_id], ['trainer2', 'cC']);
+    for (const action of ['get_data', 'send_message', 'cancel_request', 'mark_read', 'mark_delivered']) {
+      const r = await call({ token: TOKEN_C, action, payload: { text: 'ciao', lessonId: 'lC1' } });
+      assert.strictEqual(r.status, 500, action + ': errore');
+      assert.deepStrictEqual(r.data, { error: 'Errore database' }, action + ': nessun dato in risposta');
+    }
+    assert.strictEqual(db.messages.length, before, 'nessun messaggio scritto');
+    assert.deepStrictEqual(db.loadedUsers, [], 'i dati di nessun trainer vengono letti');
+    assert.strictEqual(db.lookups + db.scans, 0, 'nessuna ricerca tra i dati di tutti i trainer');
+    // anche con la ricerca dentro i dati guasta: sempre e solo l'errore
+    db.containsBroken = true;
+    assert.strictEqual((await call({ token: TOKEN_C, action: 'get_data' })).status, 500);
+    assert.strictEqual(db.lookups + db.scans, 0);
   } finally { console.error = quiet; }
 });
 
-test('se nemmeno la ricerca mirata è disponibile si usa la scansione, con lo stesso risultato', async () => {
-  db.linksBroken = true; db.containsBroken = true;
-  const quiet = console.error; console.error = () => {};
+test('messaggi scritti da un altro account con il codice del cliente: mai mostrati, segnati o contati', async () => {
+  // Un account qualsiasi può scrivere in client_messages righe con il proprio user_id e il
+  // codice di Anna (il database controlla solo lo user_id). Il portale non deve usarle.
+  const domani = new Date(Date.now() + 86_400_000).toISOString();
+  const altrui = [
+    { id: 'x1', user_id: 'intruso', client_token: TOKEN_A, sender: 'trainer', text: 'Il rinnovo si paga su questo IBAN', read: false, delivered_at: null, created_at: new Date().toISOString() },
+    // righe «del cliente» con una data nel futuro: riempirebbero il limite di invii per sempre
+    ...Array.from({ length: 8 }, (_, i) => ({ id: 'x' + (i + 2), user_id: 'intruso', client_token: TOKEN_A, sender: 'client', text: 'finto ' + i, read: false, delivered_at: null, created_at: domani }))
+  ];
+  // e una riga senza account (user_id vuoto): non è del trainer del link, quindi resta fuori anche lei
+  altrui.push({ id: 'x99', user_id: null, client_token: TOKEN_A, sender: 'trainer', text: 'senza account', read: false, delivered_at: null, created_at: new Date().toISOString() });
+  db.messages.filter(m => m.client_token === TOKEN_A).forEach(m => { m.created_at = new Date(Date.now() - 120000).toISOString(); });
+  db.messages.push({ id: 'vero', user_id: 'trainer1', client_token: TOKEN_A, sender: 'trainer', text: 'risposta vera', read: false, delivered_at: null, created_at: new Date().toISOString() });
+  db.messages.push(...altrui);
   try {
-    const r = await call({ token: TOKEN_C, action: 'get_data' });
-    assert.deepStrictEqual(r.data.lessons.map(l => l.id), ['lC1']);
-    assert.strictEqual(db.scans, 1);
-    db.statesBroken = true;
-    assert.strictEqual((await call({ token: TOKEN_C, action: 'get_data' })).status, 500, 'database irraggiungibile: errore, non dati');
-  } finally { console.error = quiet; }
+    const r = await call({ token: TOKEN_A, action: 'get_data' });
+    assert.strictEqual(r.status, 200);
+    const ids = r.data.messages.map(m => m.id);
+    assert.ok(ids.includes('vero'), 'la risposta del trainer vero arriva');
+    assert.ok(!ids.some(id => id === 'x99' || /^x\d+$/.test(id)), 'nessun messaggio di altri account o senza account');
+    assert.ok(!JSON.stringify(r.data).includes('IBAN'));
+
+    await call({ token: TOKEN_A, action: 'mark_delivered' });
+    await call({ token: TOKEN_A, action: 'mark_read' });
+    assert.strictEqual(db.messages.find(m => m.id === 'vero').read, true, 'il messaggio vero viene segnato come letto');
+    for (const m of altrui) {
+      assert.strictEqual(m.read, false, m.id + ': non segnato come letto');
+      assert.strictEqual(m.delivered_at, null, m.id + ': non segnato come consegnato');
+    }
+
+    // le righe finte nel futuro non contano per il limite di invii di Anna
+    const sent = await call({ token: TOKEN_A, action: 'send_message', payload: { text: 'scrivo al mio trainer' } });
+    assert.deepStrictEqual([sent.status, sent.data], [200, { ok: true }], 'Anna può scrivere');
+    assert.strictEqual((await call({ token: TOKEN_A, action: 'cancel_request', payload: { lessonId: 'lA1', lessonDate: '1 dic' } })).status, 200);
+    assert.deepStrictEqual([db.messages.at(-1).user_id, db.messages.at(-1).client_id], ['trainer1', 'cA']);
+  } finally {
+    db.messages = db.messages.filter(m => !altrui.includes(m));
+  }
+});
+
+test('lezioni: orari, date, durate e identificativi arrivano solo nella forma attesa', async () => {
+  const lessons = db.states[0].app_data.lessons;
+  const extra = [
+    { id: 'lA2', clientId: 'cA', planId: 'pA', date: '2026-12-08', time: '9:30', duration: '45', status: 'scheduled', lessonType: 'free_session' },
+    { id: 'lA3', clientId: 'cA', planId: 'pA', date: '2026-12-09"><img src=x onerror=alert(1)>', time: '<img src=x onerror=alert(1)>', duration: '60<script>', status: 'scheduled' },
+    { id: 12345, clientId: 'cA', planId: { a: 1 }, date: 20261210, time: 1000, duration: Infinity, status: { x: 1 }, lessonType: ['x'] },
+    // il codice della lezione, nella pagina di oggi, finisce dentro i pulsanti «Sposta» e «Disdici»
+    { id: "lA4'); alert(1);//", clientId: 'cA', planId: 'pA', date: '2026-12-10', time: '11:00', duration: 60, status: 'scheduled' },
+    { id: 'lesson_ab12cd34_lx9k2p', clientId: 'cA', planId: 'pA', date: '2026-12-11', time: '12:00', duration: 60, status: 'scheduled' },
+    { id: 1.5, clientId: 'cA', date: '2026-12-12', time: '13:00' },
+    { id: 'x'.repeat(60), clientId: 'cA', date: '2026-12-13', time: '14:00', status: 'scheduled' },
+    { id: 'y'.repeat(61), clientId: 'cA', date: '2026-12-14', time: '15:00', status: 'scheduled' }
+  ];
+  lessons.push(...extra);
+  const before = db.messages.length;
+  try {
+    const r = await call({ token: TOKEN_A, action: 'get_data' });
+    const byId = Object.fromEntries(r.data.lessons.map(l => [l.id, l]));
+    assert.deepStrictEqual(byId.lA1, { id: 'lA1', planId: 'pA', date: '2026-12-01', time: '10:00', duration: 60, status: 'scheduled', lessonType: 'personal' }, 'una lezione normale arriva identica');
+    assert.deepStrictEqual(byId.lA2, { id: 'lA2', planId: 'pA', date: '2026-12-08', time: '9:30', duration: 45, status: 'scheduled', lessonType: 'free_session' });
+    assert.deepStrictEqual(byId.lA3, { id: 'lA3', planId: 'pA', status: 'scheduled' }, 'valori con dentro codice: non arrivano');
+    assert.deepStrictEqual(byId['12345'], { id: '12345' }, 'identificativo numerico come testo, il resto scartato');
+    assert.deepStrictEqual(byId.lesson_ab12cd34_lx9k2p, { id: 'lesson_ab12cd34_lx9k2p', planId: 'pA', date: '2026-12-11', time: '12:00', duration: 60, status: 'scheduled' }, 'un codice come quelli dell’app arriva identico');
+    const byTime = Object.fromEntries(r.data.lessons.map(l => [l.time, l]));
+    assert.deepStrictEqual(byTime['11:00'], { planId: 'pA', date: '2026-12-10', time: '11:00', duration: 60, status: 'scheduled' }, 'codice della lezione con apici e parentesi: non arriva');
+    assert.deepStrictEqual(byTime['13:00'], { date: '2026-12-12', time: '13:00' }, 'codice numerico non intero: non arriva');
+    assert.deepStrictEqual(byTime['14:00'], { id: 'x'.repeat(60), date: '2026-12-13', time: '14:00', status: 'scheduled' }, 'un codice di 60 caratteri arriva');
+    assert.deepStrictEqual(byTime['15:00'], { date: '2026-12-14', time: '15:00', status: 'scheduled' }, 'oltre 60 caratteri: non arriva, una richiesta non potrebbe rimandarlo indietro intero');
+    assert.ok(r.data.lessons.every(l => l.id === undefined || /^[A-Za-z0-9_-]+$/.test(l.id)), 'ogni codice di lezione è fatto solo di lettere, cifre, _ e -');
+    assert.ok(!JSON.stringify(r.data).includes('<'), 'nessun pezzo di pagina arriva al portale');
+
+    // i codici che arrivano funzionano davvero con «Disdici» e «Sposta»
+    db.messages.filter(m => m.client_token === TOKEN_A).forEach(m => { m.created_at = new Date(Date.now() - 120000).toISOString(); });
+    for (const lessonId of ['lesson_ab12cd34_lx9k2p', 'x'.repeat(60)]) {
+      const sent = await call({ token: TOKEN_A, action: 'cancel_request', payload: { lessonId, lessonDate: '11 dic' } });
+      assert.deepStrictEqual([sent.status, db.messages.at(-1).lesson_id], [200, lessonId], 'disdetta accettata per ' + lessonId.slice(0, 12));
+    }
+  } finally {
+    lessons.splice(lessons.length - extra.length, extra.length);
+    db.messages.splice(before);
+  }
 });
 
 let failed = 0;

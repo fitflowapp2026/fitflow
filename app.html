@@ -6642,7 +6642,7 @@
 
     function coachingLinkHtml(client, id) {
       if (!cloud.coaching || !client) return '';
-      return `<a class="btn btn-soft btn-small" id="${id}" href="${escapeHtml(coachingUrl(client.id))}" style="text-decoration:none;" title="Piano alimentare, scheda di allenamento e check-in">🥗 Alimentazione</a>`;
+      return `<a class="btn btn-soft btn-small" id="${id}" href="${escapeHtml(coachingUrl(client.id))}" style="text-decoration:none;text-align:center;" title="Piano alimentare, scheda di allenamento e check-in">🥗 Alimentazione</a>`;
     }
 
     /* Prima di passare all'altra sezione partono verso il cloud le ultime modifiche:
@@ -9058,11 +9058,10 @@ function applyReportFilter() {
           <div class="mobile-selected-actions">
             <button class="btn btn-soft btn-small" id="mobileEditClientBtn" type="button">Modifica cliente</button>
             <button class="btn btn-primary btn-small" id="mobileRenewClientBtn" type="button">Rinnova pacchetto</button>
-            <button class="btn btn-soft btn-small" id="mobilePianificaBtn" type="button">📅 Pianifica</button>
+            ${coachingLinkHtml(client, 'mobileCoachingBtn')}
             <button class="btn btn-soft btn-small" id="mobileBonusLessonsBtn" type="button">＋ Bonus</button>
             <button class="btn btn-soft btn-small" id="mobileSharePortalBtn" type="button">🔗 Portale</button>
             <button class="btn btn-ghost btn-small" id="mobileRegenPortalLinkBtn" type="button" title="Crea un nuovo link e disattiva quello attuale">⟳ Nuovo link</button>
-            ${coachingLinkHtml(client, 'mobileCoachingBtn')}
             <button class="btn btn-soft btn-small" id="mobileMsgClientBtn" type="button" style="position:relative;">
               💬 Messaggi
               <span class="msg-badge" id="msgBadgeClientCard" style="top:-6px;right:-6px;">0</span>
@@ -9104,7 +9103,6 @@ function applyReportFilter() {
       document.getElementById('pianificaBtn')?.addEventListener('click', openPianificaModal);
       document.getElementById('bonusLessonsBtn')?.addEventListener('click', openBonusLessonsModal);
       document.getElementById('mobileBonusLessonsBtn')?.addEventListener('click', openBonusLessonsModal);
-      document.getElementById('mobilePianificaBtn')?.addEventListener('click', openPianificaModal);
 
       /* Portale cliente — apre il portale + condividi link */
       const sharePortalFn = () => {

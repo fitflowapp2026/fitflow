@@ -5584,6 +5584,14 @@
         .map(key => JSON.stringify(key) + ':' + stableStringify(value[key])).join(',') + '}';
     }
 
+    /* Lezione passata da "programmata" a "fatta" e nient'altro: è il segno che
+       l'app mette da sola quando l'orario è passato (autoCompleteElapsedLessons),
+       non una modifica fatta dalla persona. */
+    function isOnlyAutoCompleted(original, item) {
+      if (!original || !item || original.status !== 'scheduled' || item.status !== 'done') return false;
+      return stableStringify({ ...original, status: 'done' }) === stableStringify(item);
+    }
+
     function mergeCollection(baseList, localList, remoteList) {
       const local = Array.isArray(localList) ? localList : [];
       const remote = Array.isArray(remoteList) ? remoteList : [];
@@ -5597,11 +5605,16 @@
         localIds.add(item.id);
         const theirs = remoteMap.get(item.id);
         const original = baseMap ? baseMap.get(item.id) : undefined;
+        /* Il "fatta" messo in automatico non conta come lavoro fatto qui: senza
+           questa regola un dispositivo rimasto indietro rimetteva le lezioni
+           eliminate altrove (come "fatte", gonfiando l'incasso) e riportava
+           alla data vecchia le lezioni spostate altrove. */
+        const autoOnly = isOnlyAutoCompleted(original, item);
         if (!theirs) {
           /* Nel cloud non c'è più: se qui non è stato toccato, l'ha eliminato l'altro dispositivo */
-          if (original && same(original, item)) continue;
+          if (original && (same(original, item) || autoOnly)) continue;
           merged.push(item);
-        } else if (original && same(original, item)) {
+        } else if (original && (same(original, item) || (autoOnly && !same(original, theirs)))) {
           merged.push(theirs);
         } else {
           merged.push(item);

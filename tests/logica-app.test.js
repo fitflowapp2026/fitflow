@@ -68,12 +68,13 @@ test('modifiche diverse: vale chi ha modificato; se entrambi, vale questo dispos
   const local = base(), remote = base();
   local.clients[0].notes = 'nota locale';          // c1 cambiato solo qui
   remote.clients[1].notes = 'nota remota';         // c2 cambiato solo sull'altro
-  local.lessons[2].status = 'done';                // l3 cambiata da entrambi
+  local.lessons[2].time = '13:00';                 // l3 cambiata da entrambi
   remote.lessons[2].status = 'cancelled';
   const merged = mergeSnapshots(base(), local, remote);
   assert.strictEqual(merged.clients.find(c => c.id === 'c1').notes, 'nota locale');
   assert.strictEqual(merged.clients.find(c => c.id === 'c2').notes, 'nota remota');
-  assert.strictEqual(merged.lessons.find(l => l.id === 'l3').status, 'done');
+  assert.strictEqual(merged.lessons.find(l => l.id === 'l3').time, '13:00');
+  // (un "fatta" messo in automatico non è una modifica: vedi le prove più sotto)
 });
 
 test('un elemento eliminato altrove ma modificato qui viene tenuto', () => {
@@ -178,6 +179,44 @@ test('link del portale rigenerato altrove: resta quello nuovo anche se qui il cl
   assert.strictEqual(tokenOf(mergeSnapshots(withTokens(), local, remote), 'c1'), 'codice-vecchio-1');
   remote.clients[0].shareToken = 'codice-nuovo-altrove';
   assert.strictEqual(tokenOf(mergeSnapshots(null, local, remote), 'c1'), 'codice-vecchio-1', 'senza versione di partenza vale questo dispositivo, come per ogni altro campo');
+});
+
+test('lezione eliminata altrove e segnata "fatta" in automatico qui: non ricompare', () => {
+  // Il caso del 13/12/2026: un dispositivo rimasto indietro segna da solo "fatte"
+  // le lezioni passate; nel frattempo sull'altro dispositivo erano state eliminate.
+  const local = base(), remote = base();
+  local.lessons[0].status = 'done';                          // l1: solo il "fatta" automatico
+  local.lessons[1].status = 'done';                          // l2: idem
+  remote.lessons = remote.lessons.filter(l => l.id !== 'l1' && l.id !== 'l2');
+  const merged = mergeSnapshots(base(), local, remote);
+  assert.deepStrictEqual(ids(merged.lessons), ['l3'], 'le lezioni eliminate restano eliminate');
+});
+
+test('lezione spostata o annullata altrove e segnata "fatta" in automatico qui: vale la modifica di altrove', () => {
+  const local = base(), remote = base();
+  local.lessons[0].status = 'done';                          // l1: "fatta" automatico qui
+  remote.lessons[0].date = '2026-11-27';                     // l1: spostata sull'altro dispositivo
+  local.lessons[1].status = 'done';                          // l2: "fatta" automatico qui
+  remote.lessons[1].status = 'cancelled';                    // l2: annullata sull'altro dispositivo
+  const merged = mergeSnapshots(base(), local, remote);
+  assert.strictEqual(merged.lessons.find(l => l.id === 'l1').date, '2026-11-27', 'resta la data nuova');
+  assert.strictEqual(merged.lessons.find(l => l.id === 'l2').status, 'cancelled', 'resta annullata');
+});
+
+test('"fatta" in automatico qui e nessuna modifica altrove: resta fatta', () => {
+  const local = base(), remote = base();
+  local.lessons[0].status = 'done';
+  const merged = mergeSnapshots(base(), local, remote);
+  assert.strictEqual(merged.lessons.find(l => l.id === 'l1').status, 'done');
+});
+
+test('lezione eliminata altrove ma modificata davvero qui (nota, orario): viene tenuta', () => {
+  const local = base(), remote = base();
+  local.lessons[0].status = 'done';
+  local.lessons[0].note = 'scritta qui';                     // oltre al "fatta" c'è una modifica vera
+  remote.lessons = remote.lessons.filter(l => l.id !== 'l1');
+  const merged = mergeSnapshots(base(), local, remote);
+  assert.ok(merged.lessons.some(l => l.id === 'l1'), 'il lavoro fatto qui non si perde');
 });
 
 test('numeri di telefono: prefisso +39 sempre corretto', () => {

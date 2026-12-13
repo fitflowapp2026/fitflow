@@ -5694,6 +5694,17 @@
       const clientIds = new Set(merged.clients.map(client => client.id));
       merged.plans = merged.plans.filter(plan => clientIds.has(plan.clientId));
       merged.lessons = merged.lessons.filter(lesson => clientIds.has(lesson.clientId));
+      /* Collegamento a Google: se una delle due versioni di una lezione conosce già
+         il suo evento su Google e quella tenuta no, il collegamento resta. Altrimenti
+         alla modifica successiva la lezione verrebbe creata di nuovo su Google. */
+      const eventIdsOf = list => new Map((Array.isArray(list) ? list : []).filter(item => item && item.googleEventId).map(item => [item.id, item.googleEventId]));
+      const localEvents = eventIdsOf(local?.lessons);
+      const remoteEvents = eventIdsOf(remote?.lessons);
+      merged.lessons = merged.lessons.map(lesson => {
+        if (lesson.googleEventId) return lesson;
+        const known = localEvents.get(lesson.id) || remoteEvents.get(lesson.id);
+        return known ? { ...lesson, googleEventId: known } : lesson;
+      });
       /* Link del portale rigenerato sull'altro dispositivo ("Nuovo link"): resta
          quello nuovo anche se qui lo stesso cliente è stato modificato. Altrimenti
          tornerebbe a funzionare il link vecchio, disattivato apposta. */
@@ -6140,6 +6151,8 @@
     function wipeLocalData() {
       try {
         [STORAGE_KEY, BACKUP_LATEST_KEY, BACKUP_HISTORY_KEY, UI_STATE_KEY, SYNC_META_KEY].forEach(key => localStorage.removeItem(key));
+        /* lezioni in attesa di Google: appartengono all'account che esce */
+        Object.keys(localStorage).filter(key => key.startsWith('dsworld_google_da_inviare_v1:')).forEach(key => localStorage.removeItem(key));
         sessionStorage.removeItem(SESSION_BACKUP_KEY);
       } catch (_) {}
       _syncMeta = {};
@@ -6356,6 +6369,11 @@
       } else if (loggedIn) {
         hint = 'Collega Google per creare e sincronizzare automaticamente il calendario FitFlow Clienti. Gli altri calendari Google selezionati sul tuo account bloccano gli slot non disponibili.';
       }
+      const pendingCount = loggedIn ? googlePendingStore().count() : 0;
+      if (pendingCount) {
+        hint = `${hint} • ${pendingCount === 1 ? '1 lezione da inviare' : `${pendingCount} lezioni da inviare`} a Google: riprovo da solo`;
+        if (el.googleStatusLabel && !cloud.google?.syncing) el.googleStatusLabel.textContent = `${baseStatus} · ${pendingCount} da inviare`;
+      }
       if (cloud.google?.lastError) hint = `${hint} • ${cloud.google.lastError}`;
       if (el.googleStatusHint) el.googleStatusHint.textContent = hint;
       if (el.connectGoogleBtn) el.connectGoogleBtn.textContent = connected ? 'Ricollega Google Calendar' : 'Collega Google Calendar';
@@ -6388,7 +6406,7 @@
       }
     }
 
-    async function refreshGoogleStatus() {
+    async function refreshGoogleStatus({ flush = true } = {}) {
       if (!cloud.user || !cloud.client || cloud.allowLocalOnly) {
         resetGoogleState();
         return false;
@@ -6400,6 +6418,10 @@
         cloud.google.calendarName = data.calendarName || 'FitFlow Clienti';
         cloud.google.googleEmail = data.googleEmail || '';
         cloud.google.lastError = '';
+        cloud.google.statusChecked = true;
+        /* Google davvero non collegato: non c'è niente da inviare in sospeso */
+        if (!cloud.google.connected) googlePendingStore().clearAll();
+        else if (flush) setTimeout(() => flushGooglePending({ force: true }), 0);
       } catch (error) {
         console.error(error);
         cloud.google.connected = false;
@@ -6407,6 +6429,7 @@
         cloud.google.calendarName = '';
         cloud.google.googleEmail = '';
         cloud.google.lastError = 'stato Google non disponibile';
+        cloud.google.statusChecked = false;
       }
       updateGoogleUi();
       return cloud.google.connected;
@@ -6456,9 +6479,83 @@
       return false;
     }
 
+    /* ── Lezioni da inviare a Google ──────────────────────────────────
+       Ogni invio a Google viene annotato PRIMA di partire e tolto solo quando
+       Google ha risposto. Se l'invio si perde (poca rete, app chiusa o telefono
+       bloccato subito dopo il salvataggio, Google non raggiungibile all'apertura)
+       l'annotazione resta, e l'app riprova da sola appena può. Ripetere un invio
+       è sicuro: dal lato server una lezione non diventa mai due eventi.
+       Le funzioni tra i segnaposto vengono eseguite da tests/logica-app.test.js. */
+    /* prova:google-attesa:inizio */
+    function createGooglePendingStore(storage, getKey) {
+      const read = () => {
+        const key = getKey();
+        if (!key) return {};
+        try {
+          const data = JSON.parse(storage.getItem(key) || '{}');
+          return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+        } catch (_) { return {}; }
+      };
+      const write = map => {
+        const key = getKey();
+        if (!key) return;
+        try {
+          if (Object.keys(map).length) storage.setItem(key, JSON.stringify(map));
+          else storage.removeItem(key);
+        } catch (_) {}
+      };
+      let counter = 0;
+      return {
+        /* annota l'invio di una lezione; restituisce il segno da usare per toglierla */
+        mark(lessonId, { action = 'upsert', eventId = '', create = false } = {}) {
+          if (!lessonId || !getKey()) return '';
+          const map = read();
+          const previous = map[lessonId];
+          const token = `${Date.now()}-${++counter}`;
+          map[lessonId] = {
+            action,
+            eventId: eventId || previous?.eventId || '',
+            /* "può creare": resta vero finché l'evento non è arrivato a Google */
+            create: Boolean(create || previous?.create),
+            token
+          };
+          write(map);
+          return token;
+        },
+        /* toglie l'annotazione solo se nel frattempo non ne è arrivata una più recente */
+        clear(lessonId, token = '') {
+          const map = read();
+          if (!map[lessonId]) return;
+          if (token && map[lessonId].token !== token) return;
+          delete map[lessonId];
+          write(map);
+        },
+        get(lessonId) { return read()[lessonId] || null; },
+        list() { return Object.entries(read()).map(([id, entry]) => ({ id, ...entry })); },
+        count() { return Object.keys(read()).length; },
+        clearAll() { write({}); }
+      };
+    }
+    /* prova:google-attesa:fine */
+
+    /* var e funzione (non const): updateGoogleUi può essere chiamata prima che
+       l'esecuzione arrivi qui */
+    var _googlePendingStore = null;
+    var _googleFailToastAt = 0;
+    function googlePendingStore() {
+      if (!_googlePendingStore) {
+        _googlePendingStore = createGooglePendingStore(
+          { getItem: k => localStorage.getItem(k), setItem: (k, v) => localStorage.setItem(k, v), removeItem: k => localStorage.removeItem(k) },
+          () => (cloud.user?.id ? 'dsworld_google_da_inviare_v1:' + cloud.user.id : '')
+        );
+      }
+      return _googlePendingStore;
+    }
+
     async function requestGoogleLessonSync(action, lessonLike, { silent = true, allowCreateWithoutEventId = false } = {}) {
-      if (!cloud.user || !cloud.google?.connected) return { skipped: true };
+      if (!cloud.user) return { skipped: true };
       const isDelete = action === 'delete';
+      const lessonId = lessonLike?.id || lessonLike;
 
       // FIX: per le azioni di DELETE il payload va costruito SUBITO (la lezione viene rimossa
       // dallo stato prima di questa chiamata, quindi non sarebbe più disponibile dopo).
@@ -6467,34 +6564,97 @@
       const eagerPayload = isDelete ? buildGoogleSyncPayload(lessonLike) : null;
       if (isDelete) {
         if (!eagerPayload) return { skipped: true };
-        if (shouldSkipGoogleCreateForLesson(action, eagerPayload, { allowCreateWithoutEventId })) return { skipped: true, reason: 'missing_google_event_id' };
+        /* Senza codice evento si elimina lo stesso se un invio di questa lezione era
+           ancora in sospeso: su Google potrebbe esserci arrivata (il server la cerca). */
+        const wasPending = Boolean(googlePendingStore().get(eagerPayload.id));
+        if (!wasPending && shouldSkipGoogleCreateForLesson(action, eagerPayload, { allowCreateWithoutEventId })) return { skipped: true, reason: 'missing_google_event_id' };
       }
+
+      /* Google sicuramente non collegato: niente da annotare */
+      if (!cloud.google?.connected && cloud.google?.statusChecked) return { skipped: true };
+      const pendingToken = googlePendingStore().mark(lessonId, {
+        action: isDelete ? 'delete' : 'upsert',
+        eventId: isDelete ? eagerPayload.googleEventId : '',
+        create: allowCreateWithoutEventId
+      });
+      updateGoogleUi();
+      /* Stato di Google non ancora noto (rete assente all'apertura): resta annotata
+         e partirà con flushGooglePending */
+      if (!cloud.google?.connected) return { skipped: true, pending: true };
 
       return queueGoogleTask(async () => {
         // Costruzione payload lazy per upsert: in questo momento il task precedente in coda
         // ha già salvato il googleEventId reale, quindi il payload sarà sempre aggiornato.
         const payload = isDelete ? eagerPayload : buildGoogleSyncPayload(lessonLike);
-        if (!payload) return { skipped: true };
-        if (!isDelete && shouldSkipGoogleCreateForLesson(action, payload, { allowCreateWithoutEventId })) return { skipped: true, reason: 'missing_google_event_id' };
+        const createAllowed = allowCreateWithoutEventId || Boolean(googlePendingStore().get(lessonId)?.create);
+        if (!payload || (!isDelete && shouldSkipGoogleCreateForLesson(action, payload, { allowCreateWithoutEventId: createAllowed }))) {
+          /* niente da inviare (lezione eliminata nel frattempo, o già svolta e mai stata su Google) */
+          googlePendingStore().clear(lessonId, pendingToken);
+          updateGoogleUi();
+          return { skipped: true };
+        }
 
         cloud.google.syncing = true;
         cloud.google.lastError = '';
         updateGoogleUi();
-        const result = await googleApi('google-sync', { method: 'POST', body: { action, lesson: payload } });
-        cloud.google.syncing = false;
-        cloud.google.lastSyncAt = new Date().toISOString();
-        cloud.google.lastError = '';
-        if (action !== 'delete' && result?.googleEventId) {
-          const liveLesson = getLesson(payload.id);
-          if (liveLesson && liveLesson.googleEventId !== result.googleEventId) {
-            liveLesson.googleEventId = result.googleEventId;
-            saveState();
+        try {
+          const result = await googleApi('google-sync', { method: 'POST', body: { action, lesson: payload } });
+          cloud.google.lastSyncAt = new Date().toISOString();
+          cloud.google.lastError = '';
+          if (!result?.skipped) googlePendingStore().clear(lessonId, pendingToken);
+          if (action !== 'delete' && result?.googleEventId) {
+            const liveLesson = getLesson(payload.id);
+            if (liveLesson && liveLesson.googleEventId !== result.googleEventId) {
+              liveLesson.googleEventId = result.googleEventId;
+              saveState();
+            }
+          }
+          if (result?.calendarName) cloud.google.calendarName = result.calendarName;
+          return result;
+        } catch (error) {
+          /* Prima l'errore era silenzioso: ora si avvisa (al massimo una volta al minuto)
+             e la lezione resta da inviare */
+          if (silent && Date.now() - _googleFailToastAt > 60000) {
+            _googleFailToastAt = Date.now();
+            showToast('Lezione non ancora su Google Calendar: riprovo appena possibile.', 'warn');
+          }
+          throw error;
+        } finally {
+          cloud.google.syncing = false;
+          updateGoogleUi();
+        }
+      }, { silent: isDelete ? false : silent });
+    }
+
+    /* Rimanda a Google le lezioni rimaste in sospeso. Parte all'apertura, quando
+       torna la rete e quando l'app torna in primo piano. */
+    var _googleFlushRunning = false;
+    var _googleFlushAt = 0;
+    async function flushGooglePending({ force = false } = {}) {
+      if (!cloud.user || cloud.allowLocalOnly || _googleFlushRunning) return;
+      if (!googlePendingStore().count()) return;
+      if (!force && Date.now() - _googleFlushAt < 20000) return;
+      _googleFlushRunning = true;
+      _googleFlushAt = Date.now();
+      try {
+        /* Stato di Google non ancora noto (per esempio rete assente all'apertura): si richiede */
+        if (!cloud.google?.statusChecked) await refreshGoogleStatus({ flush: false });
+        if (!cloud.google?.connected) return;
+        for (const entry of googlePendingStore().list()) {
+          /* Vale com'è adesso la lezione: se non c'è più va tolta da Google, se c'è va aggiornata */
+          const lesson = getLesson(entry.id);
+          if (!lesson) {
+            await requestGoogleLessonSync('delete', { id: entry.id, googleEventId: entry.eventId || '' });
+          } else {
+            await requestGoogleLessonSync('upsert', entry.id, { allowCreateWithoutEventId: Boolean(entry.create) });
           }
         }
-        if (result?.calendarName) cloud.google.calendarName = result.calendarName;
+      } catch (error) {
+        console.error(error);
+      } finally {
+        _googleFlushRunning = false;
         updateGoogleUi();
-        return result;
-      }, { silent: isDelete ? false : silent });
+      }
     }
 
     async function syncAllLessonsToGoogle(showToastOnSuccess = true) {
@@ -6526,6 +6686,7 @@
           if (result.skipped) break;
           (result.mappings || []).forEach(mapping => {
             const lesson = getLesson(mapping.id);
+            if (mapping.googleEventId && !mapping.error) googlePendingStore().clear(mapping.id);
             if (lesson && mapping.googleEventId && lesson.googleEventId !== mapping.googleEventId) {
               lesson.googleEventId = mapping.googleEventId;
               changed = true;
@@ -11769,6 +11930,8 @@ function renderClientFormStickySummary() {
       /* App di nuovo in primo piano: prende le novità fatte da altri dispositivi */
       recoverSessionIfOffline();
       refreshFromCloudIfNewer().catch(error => console.error(error));
+      /* ...e rimanda a Google le lezioni rimaste in sospeso */
+      flushGooglePending();
     });
     window.addEventListener('beforeunload', () => {
       /* Dopo un'uscita dall'account (anche fatta da un'altra scheda) non si riscrive
@@ -13209,6 +13372,7 @@ function renderClientFormStickySummary() {
         refreshFromCloudIfNewer({ force: true })
           .then(() => syncStateToCloud())
           .catch(err => console.error('Reconnect sync failed:', err));
+        flushGooglePending({ force: true });
       }
     });
     window.addEventListener('offline', () => {

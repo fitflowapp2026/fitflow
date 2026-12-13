@@ -25,6 +25,8 @@ vm.runInContext(`${extract('dati-completi')}\nthis.dati = { buildFullExport, ema
 const { buildFullExport, emailMatchesAccount } = sandbox.dati;
 vm.runInContext(`${extract('incasso')}\nthis.incasso = { lessonRevenueValue, planPriceForRevenue, isFreeSessionLesson };`, sandbox);
 const { lessonRevenueValue } = sandbox.incasso;
+vm.runInContext(`${extract('google-attesa')}\nthis.attesa = { createGooglePendingStore };`, sandbox);
+const { createGooglePendingStore } = sandbox.attesa;
 
 const tests = [];
 const test = (title, fn) => tests.push([title, fn]);
@@ -263,6 +265,63 @@ test('incasso: le free session valgono 0 anche se la lezione non è segnata come
   assert.strictEqual(lessonRevenueValue(lesson, plan, freePkg, client, [lesson], true), 0);
   const personal = { id: 'pP', clientId: 'cX', packageId: 'k4', totalPrice: 420 };
   assert.strictEqual(lessonRevenueValue({ ...lesson, planId: 'pP', lessonType: 'free_session' }, personal, pacchetto4, client, [], true), 0);
+});
+
+test('unione: il collegamento a Google di una lezione non si perde', () => {
+  // Telefono: la lezione è appena arrivata su Google (codice evento salvato).
+  // Computer: nel frattempo ha cambiato l'orario della stessa lezione, senza codice evento.
+  const local = base(), remote = base();
+  local.lessons[0].time = '18:00';                       // modifica qui, senza codice evento
+  remote.lessons[0].googleEventId = 'ev-l1';             // arrivata su Google dall'altro dispositivo
+  const merged = mergeSnapshots(base(), local, remote);
+  const l1 = merged.lessons.find(l => l.id === 'l1');
+  assert.strictEqual(l1.time, '18:00', 'resta la modifica fatta qui');
+  assert.strictEqual(l1.googleEventId, 'ev-l1', 'e resta il collegamento a Google');
+  assert.ok(!('googleEventId' in local.lessons[0]), "i dati di partenza non vengono toccati dall'unione");
+  // Al contrario: codice evento qui, modifica altrove
+  const local2 = base(), remote2 = base();
+  local2.lessons[1].googleEventId = 'ev-l2';
+  remote2.lessons[1].time = '12:00';
+  const merged2 = mergeSnapshots(base(), local2, remote2);
+  assert.strictEqual(merged2.lessons.find(l => l.id === 'l2').googleEventId, 'ev-l2');
+});
+
+test('lezioni da inviare a Google: annotate prima, tolte solo a invio riuscito', () => {
+  const memory = new Map();
+  const storage = { getItem: k => (memory.has(k) ? memory.get(k) : null), setItem: (k, v) => memory.set(k, String(v)), removeItem: k => memory.delete(k) };
+  let user = 'u1';
+  const store = createGooglePendingStore(storage, () => (user ? 'chiave:' + user : ''));
+
+  const t1 = store.mark('l1', { create: true });
+  assert.strictEqual(store.count(), 1);
+  // L'app viene chiusa a metà invio: alla riapertura l'annotazione c'è ancora
+  const reopened = createGooglePendingStore(storage, () => 'chiave:u1');
+  assert.strictEqual(reopened.get('l1').create, true);
+
+  // Nuova modifica della stessa lezione mentre il primo invio era in corso:
+  // il primo invio riuscito non cancella l'annotazione più recente
+  const t2 = store.mark('l1');
+  store.clear('l1', t1);
+  assert.strictEqual(store.count(), 1, 'resta da inviare la modifica più recente');
+  assert.strictEqual(store.get('l1').create, true, '"può creare" resta finché non arriva a Google');
+  store.clear('l1', t2);
+  assert.strictEqual(store.count(), 0);
+  assert.ok(!memory.has('chiave:u1'), 'lista vuota: niente lasciato nel dispositivo');
+
+  // Eliminazione: si ricorda il codice evento
+  store.mark('l2', { action: 'delete', eventId: 'ev2' });
+  assert.deepStrictEqual(Array.from(store.list(), e => [e.id, e.action, e.eventId]), [['l2', 'delete', 'ev2']]);
+  store.clearAll();
+  assert.strictEqual(store.count(), 0);
+
+  // Senza account non si annota niente; dati rovinati non fanno cadere l'app
+  user = '';
+  assert.strictEqual(store.mark('l3'), '');
+  user = 'u1';
+  memory.set('chiave:u1', 'non è json');
+  assert.strictEqual(store.count(), 0);
+  store.mark('l4');
+  assert.strictEqual(store.count(), 1);
 });
 
 test('numeri di telefono: prefisso +39 sempre corretto', () => {

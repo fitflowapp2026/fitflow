@@ -245,19 +245,40 @@ function buildEventBody(lesson) {
   };
 }
 
-async function insertEvent(accessToken, calendarId, lesson) {
+/* Codice fisso dell'evento Google di una lezione, ricavato dal codice della
+   lezione: la stessa lezione non può mai diventare due eventi. Google accetta
+   per i codici solo cifre e lettere a-v (qui: cifre e a-f), da 5 caratteri in su. */
+function fitflowEventId(lessonId) {
+  return 'ff' + crypto.createHash('sha256').update(String(lessonId)).digest('hex').slice(0, 40);
+}
+
+/* Evento già presente su Google per questa lezione (anche se creato prima che
+   esistesse il codice fisso), oppure null. Gli eventi eliminati non contano. */
+async function findLessonEvent(accessToken, calendarId, lessonId) {
+  const params = new URLSearchParams({
+    privateExtendedProperty: `fitflowLessonId=${String(lessonId)}`,
+    maxResults: '5',
+    showDeleted: 'false'
+  });
+  const data = await googleApi(accessToken, `/calendars/${encodeURIComponent(calendarId)}/events?${params.toString()}`);
+  const items = Array.isArray(data?.items) ? data.items : [];
+  return items.find(item => item && item.id && item.status !== 'cancelled') || null;
+}
+
+async function insertEvent(accessToken, calendarId, lesson, eventId = '') {
   const path = `/calendars/${encodeURIComponent(calendarId)}/events${lesson.sendCalendarInvite && lesson.clientEmail ? '?sendUpdates=all' : ''}`;
   return googleApi(accessToken, path, {
     method: 'POST',
-    body: buildEventBody(lesson)
+    body: { ...(eventId ? { id: eventId } : {}), ...buildEventBody(lesson) }
   });
 }
 
-async function updateEvent(accessToken, calendarId, eventId, lesson) {
+async function updateEvent(accessToken, calendarId, eventId, lesson, { restore = false } = {}) {
   const path = `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}${lesson.sendCalendarInvite && lesson.clientEmail ? '?sendUpdates=all' : ''}`;
   return googleApi(accessToken, path, {
     method: 'PUT',
-    body: buildEventBody(lesson)
+    /* restore: l'evento con quel codice era stato eliminato da Google, lo si rimette */
+    body: { ...buildEventBody(lesson), ...(restore ? { status: 'confirmed' } : {}) }
   });
 }
 
@@ -303,6 +324,8 @@ module.exports = {
   encryptRefreshToken,
   decryptRefreshToken,
   ensureCalendar,
+  fitflowEventId,
+  findLessonEvent,
   insertEvent,
   updateEvent,
   deleteEvent,

@@ -39,6 +39,7 @@ global.fetch = async (url, opts = {}) => {
   }
   if (url.startsWith('https://oauth2.googleapis.com/token')) return res(200, { access_token: 'at' });
   if (url.endsWith('/calendars/cal1')) return res(200, { id: 'cal1', summary: 'FitFlow Clienti' });
+  if (url.includes('/events?') && method === 'GET') return res(200, { items: [] });
   if (url.includes('/events/gone') && method === 'PUT') return res(404, { error: { message: 'not found' } });
   if (url.includes('/events/') && method === 'PUT') return res(200, { id: 'ev1' });
   if (url.includes('/events/') && method === 'DELETE') return res(204, null);
@@ -524,6 +525,120 @@ const quiet = console.error; console.error = () => {};
     assert.deepStrictEqual(JSON.parse(r.body), { ok: true, googleRevoked: true }, 'ripetendo la richiesta si completa');
     scollegato(A);
     brunoIntatto();
+
+    global.fetch = previousFetch;
+  }
+
+  // ── Google Calendar: niente doppioni ───────────────────────────────
+  // Un calendario Google finto che ricorda gli eventi, per provare i casi in cui
+  // l'app non conosce l'evento di una lezione (risposta persa, app chiusa a metà).
+  {
+    const previousFetch = global.fetch;
+    let events;      // id → evento
+    let posts;       // quante volte un evento è stato creato
+    let autoId;
+    const reset = () => { events = new Map(); posts = 0; autoId = 0; };
+    const live = () => [...events.values()].filter(e => e.status !== 'cancelled');
+    global.fetch = async (url, opts = {}) => {
+      const method = opts.method || 'GET';
+      calls.push(`${method} ${String(url).split('?')[0]}`);
+      const u = new URL(String(url));
+      if (u.origin === 'https://db.test' && u.pathname === '/auth/v1/user') return res(200, { id: 'u1', email: 'x@test' });
+      if (u.pathname === '/rest/v1/google_calendar_connections') return res(200, [connection]);
+      if (u.origin === 'https://oauth2.googleapis.com') return res(200, { access_token: 'at' });
+      if (u.pathname.endsWith('/calendars/cal1')) return res(200, { id: 'cal1', summary: 'FitFlow Clienti' });
+      const m = u.pathname.match(/\/calendars\/cal1\/events(?:\/([^/]+))?$/);
+      assert.ok(m, 'chiamata non prevista: ' + method + ' ' + url);
+      const id = m[1] ? decodeURIComponent(m[1]) : '';
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      if (method === 'GET' && !id) {
+        const [key, value] = (u.searchParams.get('privateExtendedProperty') || '').split('=');
+        const showDeleted = u.searchParams.get('showDeleted') === 'true';
+        return res(200, { items: [...events.values()].filter(e => (showDeleted || e.status !== 'cancelled') && e.extendedProperties?.private?.[key] === value) });
+      }
+      if (method === 'POST') {
+        const newId = body.id || 'auto' + (++autoId);
+        if (body.id && !/^[a-v0-9]{5,1024}$/.test(body.id)) return res(400, { error: { message: 'Invalid resource id value.' } });
+        if (events.has(newId)) return res(409, { error: { message: 'The requested identifier already exists.' } });
+        posts++;
+        events.set(newId, { ...body, id: newId, status: 'confirmed' });
+        return res(200, events.get(newId));
+      }
+      if (method === 'PUT') {
+        if (!events.has(id)) return res(404, { error: { message: 'Not Found' } });
+        const before = events.get(id);
+        events.set(id, { ...body, id, status: body.status || before.status });
+        return res(200, events.get(id));
+      }
+      if (method === 'DELETE') {
+        if (!events.has(id) || events.get(id).status === 'cancelled') return res(410, { error: { message: 'Resource has been deleted' } });
+        events.get(id).status = 'cancelled';
+        return res(204, null);
+      }
+      throw new Error('fetch non previsto: ' + method + ' ' + url);
+    };
+    const sync = fn('google-sync.js').handler;
+    const send = async body => JSON.parse((await sync(ev('POST', body))).body);
+    const lezione = { id: 'lesson_abc_123', date: '2026-12-18', time: '19:00', duration: 60, clientName: 'Luca', status: 'scheduled' };
+
+    // Prima creazione: un solo evento, con il codice fisso della lezione
+    reset();
+    let out = await send({ lesson: lezione });
+    assert.strictEqual(posts, 1);
+    assert.match(out.googleEventId, /^ff[0-9a-f]{40}$/, 'codice fisso accettato da Google (cifre e lettere a-v)');
+
+    // La risposta si era persa: l'app rimanda la lezione senza codice evento → nessun doppione
+    out = await send({ lesson: { ...lezione, time: '18:00' } });
+    assert.strictEqual(posts, 1, 'nessun secondo evento');
+    assert.strictEqual(live().length, 1);
+    assert.strictEqual(live()[0].start.dateTime, '2026-12-18T18:00:00', "l'evento esistente viene aggiornato");
+
+    // Evento creato prima di questa correzione (codice casuale) e risposta persa: lo si ritrova
+    reset();
+    events.set('vecchio1', { id: 'vecchio1', status: 'confirmed', extendedProperties: { private: { fitflowLessonId: lezione.id } } });
+    out = await send({ lesson: lezione });
+    assert.strictEqual(out.googleEventId, 'vecchio1');
+    assert.strictEqual(posts, 0, 'nessun evento nuovo');
+
+    // Due invii contemporanei della stessa lezione: un solo evento
+    reset();
+    const both = await Promise.all([send({ lesson: lezione }), send({ lesson: lezione })]);
+    assert.strictEqual(live().length, 1, 'un solo evento anche con due invii insieme');
+    assert.strictEqual(both[0].googleEventId, both[1].googleEventId);
+
+    // Evento eliminato su Google e risposta persa (l'app non ne conosce il codice):
+    // la lezione lo rimette, riusando lo stesso codice, senza doppioni
+    reset();
+    out = await send({ lesson: lezione });
+    events.get(out.googleEventId).status = 'cancelled';
+    const again = await send({ lesson: lezione });
+    assert.strictEqual(again.googleEventId, out.googleEventId);
+    assert.strictEqual(live().length, 1, "l'evento eliminato torna visibile");
+    assert.strictEqual(events.size, 1, 'nessun evento in più');
+
+    // Lezione eliminata in FitFlow prima che l'app conoscesse il codice evento: l'evento sparisce lo stesso
+    reset();
+    await send({ lesson: lezione });
+    out = await send({ action: 'delete', lesson: { id: lezione.id, googleEventId: '' } });
+    assert.strictEqual(out.deleted, true);
+    assert.strictEqual(live().length, 0);
+    // ...e se su Google non c'è niente, nessun errore
+    out = await send({ action: 'delete', lesson: { id: 'mai-inviata', googleEventId: '' } });
+    assert.deepStrictEqual(out, { id: 'mai-inviata', deleted: false, calendarName: 'FitFlow Clienti' });
+
+    // Lezioni diverse: eventi diversi
+    reset();
+    await send({ lesson: lezione });
+    await send({ lesson: { ...lezione, id: 'lesson_altra' } });
+    assert.strictEqual(live().length, 2);
+
+    // "Sync Google" rifatto due volte di fila: nessun doppione
+    reset();
+    const replay = fn('google-replay-sync.js').handler;
+    const lotto = [lezione, { ...lezione, id: 'l-b' }, { ...lezione, id: 'l-c' }];
+    await replay(ev('POST', { lessons: lotto }));
+    await replay(ev('POST', { lessons: lotto }));
+    assert.strictEqual(live().length, 3, 'tre lezioni, tre eventi');
 
     global.fetch = previousFetch;
   }

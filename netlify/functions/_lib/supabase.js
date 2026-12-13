@@ -30,6 +30,31 @@ async function serviceRequest(path, { method = 'GET', body = null, headers = {} 
   return text ? JSON.parse(text) : null;
 }
 
+// Come serviceRequest, ma senza errore quando la risposta non è positiva: serve a chi
+// deve distinguere i casi (per esempio una tabella che non esiste ancora).
+async function serviceFetch(path, { method = 'GET', body = null, headers = {} } = {}) {
+  const response = await fetch(`${getSupabaseUrl()}${path}`, {
+    method,
+    headers: {
+      apikey: getServiceRoleKey(),
+      Authorization: `Bearer ${getServiceRoleKey()}`,
+      'Content-Type': 'application/json',
+      ...headers
+    },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
+  return { status: response.status, ok: response.ok, data, text };
+}
+
+// La risposta dell'archivio quando una tabella non esiste (per esempio: la sezione
+// alimentazione e allenamento non è stata installata). Vale per serviceFetch e per
+// le risposte di coaching-auth.rest, che hanno la stessa forma.
+const tableMissing = result => Boolean(result) && result.status === 404
+  && ['PGRST205', '42P01'].includes(String(result.data?.code || ''));
+
 async function verifyUser(accessToken) {
   if (!accessToken) throw new Error('Missing access token');
   const response = await fetch(`${getSupabaseUrl()}/auth/v1/user`, {
@@ -84,13 +109,24 @@ function isUserId(value) {
 }
 
 // Elimina da una tabella SOLO le righe di quell'utente (colonna user_id).
-async function deleteUserRows(table, userId) {
+// Con `missingOk` una tabella che non esiste (sezione installata solo in parte) vale
+// come «nessuna riga da togliere»; ogni altra risposta negativa resta un errore.
+async function deleteUserRows(table, userId, { missingOk = false } = {}) {
   if (!isUserId(userId)) throw new Error('Id utente non valido');
   if (!/^[a-z_]+$/.test(String(table))) throw new Error('Nome tabella non valido');
-  await serviceRequest(`/rest/v1/${table}?user_id=eq.${encodeURIComponent(userId)}`, {
-    method: 'DELETE',
-    headers: { Prefer: 'return=minimal' }
-  });
+  const path = `/rest/v1/${table}?user_id=eq.${encodeURIComponent(userId)}`;
+  const options = { method: 'DELETE', headers: { Prefer: 'return=minimal' } };
+  if (!missingOk) {
+    await serviceRequest(path, options);
+    return;
+  }
+  const result = await serviceFetch(path, options);
+  if (tableMissing(result)) return;
+  if (!result.ok) {
+    // Il dettaglio resta nei log del server: al browser arriva solo un errore generico
+    console.error(`[supabase] request failed: DELETE ${path.split('?')[0]} → ${result.status} ${String(result.text || '').slice(0, 300)}`);
+    throw new Error('Errore database');
+  }
 }
 
 // Elimina l'utente di Supabase Auth: email, password e sessioni aperte.
@@ -103,6 +139,8 @@ async function deleteAuthUser(userId) {
 }
 
 module.exports = {
+  serviceFetch,
+  tableMissing,
   verifyUser,
   getGoogleConnection,
   upsertGoogleConnection,

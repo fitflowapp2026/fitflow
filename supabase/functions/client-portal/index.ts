@@ -1,6 +1,7 @@
 // supabase/functions/client-portal/index.ts
-// Deploy con: supabase functions deploy client-portal
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+// Deploy con: supabase functions deploy client-portal  (vedi DA-PUBBLICARE.md)
+// Versione della libreria fissata: la stessa che usano app.html e client.html
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.119.0'
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -30,6 +31,45 @@ function shortText(value: unknown): string {
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: CORS })
+}
+
+// I dati del trainer arrivano al portale così come sono scritti nel suo account: qui si
+// lasciano passare solo valori della forma attesa (un orario «10:00», una data
+// «2026-12-01», una durata numerica, un identificativo testuale). Un valore diverso non
+// arriva al portale, come un campo mai compilato. Con i dati veri non cambia nulla.
+const TIME_RE = /^\d{1,2}:\d{2}$/
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+const DURATION_RE = /^\d{1,4}$/
+
+function idText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return undefined
+}
+// Il codice di una lezione, nella pagina del portale pubblicata prima di questa funzione,
+// finisce senza protezione dentro i pulsanti «Sposta» e «Disdici»: arriva solo se è fatto
+// di lettere, cifre, «_» e «-», come i codici che crea l'app (per esempio
+// «lesson_ab12cd34_lx9k2p»), e se non supera i MAX_FIELD caratteri che una richiesta
+// «Sposta» o «Disdici» può rimandare indietro (shortText). Così nessun account può far
+// partire del codice nascosto nella pagina di chi apre il suo link.
+const LESSON_ID_RE = new RegExp(`^[A-Za-z0-9_-]{1,${MAX_FIELD}}$`)
+function lessonIdText(value: unknown): string | undefined {
+  const text = idText(value)
+  return text !== undefined && LESSON_ID_RE.test(text) ? text : undefined
+}
+function timeText(value: unknown): string | undefined {
+  return typeof value === 'string' && TIME_RE.test(value) ? value : undefined
+}
+function dateText(value: unknown): string | undefined {
+  return typeof value === 'string' && DATE_RE.test(value) ? value : undefined
+}
+function durationNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
+  if (typeof value === 'string' && DURATION_RE.test(value.trim())) return Number(value.trim())
+  return undefined
+}
+function wordText(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
 }
 
 Deno.serve(async (req: Request) => {
@@ -68,24 +108,13 @@ Deno.serve(async (req: Request) => {
     .maybeSingle()
 
   if (link.error) {
-    // Riserva: la tabella non risponde (es. migrazione non ancora applicata).
-    // Si usa la ricerca di prima, dentro i dati dei trainer (filtro jsonb nel database).
-    console.error('[client-portal] tabella dei link non disponibile, uso la ricerca di riserva:', link.error.message)
-    const lookup = await supabase
-      .from('user_app_state')
-      .select('user_id, app_data')
-      .contains('app_data', { clients: [{ shareToken: token }] })
-      .limit(1)
-
-    if (lookup.error) {
-      // Ultima riserva (es. colonna non jsonb): scansione completa.
-      console.error('[client-portal] lookup mirato fallito, uso scansione:', lookup.error.message)
-      const all = await supabase.from('user_app_state').select('user_id, app_data')
-      if (all.error) return json({ error: 'Errore database' }, 500)
-      rows = all.data
-    } else {
-      rows = lookup.data
-    }
+    // La tabella dei link non risponde: errore, come fa coaching-portal.js. Non si
+    // cerca più il codice nei dati di tutti i trainer (la vecchia «ricerca di riserva»):
+    // lì la regola «il link resta a chi lo ha registrato per primo» non vale, e un altro
+    // account che avesse copiato il codice nei propri dati potrebbe essere servito al
+    // posto del trainer vero.
+    console.error('[client-portal] tabella dei link non disponibile:', link.error.message)
+    return json({ error: 'Errore database' }, 500)
   } else if (link.data) {
     const owner = await supabase
       .from('user_app_state')
@@ -128,12 +157,19 @@ Deno.serve(async (req: Request) => {
   // Conta i messaggi già arrivati da questo link nell'ultimo minuto e nelle ultime
   // 24 ore. Se il conteggio non riesce si lascia passare: meglio un messaggio in
   // più che bloccare un cliente per un errore del database.
+  //
+  // MESSAGGI: SEMPRE CODICE + TRAINER DEL LINK. Ogni account può scrivere righe in
+  // client_messages con il proprio user_id e un client_token qualsiasi (il database
+  // controlla solo lo user_id). Qui contano, si mostrano e si segnano solo le righe
+  // del trainer a cui appartiene il link (foundUserId): le righe vere hanno sempre
+  // il suo user_id, quindi per il cliente e per il trainer non cambia nulla.
   if (WRITE_ACTIONS.has(action)) {
     const sentSince = async (ms: number) => {
       const { count, error } = await supabase
         .from('client_messages')
         .select('id', { count: 'exact', head: true })
         .eq('client_token', token)
+        .eq('user_id', foundUserId)
         .eq('sender', 'client')
         .gte('created_at', new Date(Date.now() - ms).toISOString())
       return error ? 0 : (count ?? 0)
@@ -149,13 +185,13 @@ Deno.serve(async (req: Request) => {
     const lessons = ((appData.lessons ?? []) as Record<string, unknown>[])
       .filter((l) => l.clientId === clientId)
       .map((l) => ({
-        id: l.id,
-        planId: l.planId,
-        date: l.date,
-        time: l.time,
-        duration: l.duration,
-        status: l.status,
-        lessonType: l.lessonType,
+        id: lessonIdText(l.id),
+        planId: idText(l.planId),
+        date: dateText(l.date),
+        time: timeText(l.time),
+        duration: durationNumber(l.duration),
+        status: wordText(l.status),
+        lessonType: wordText(l.lessonType),
       }))
 
     const plans = (appData.plans ?? []) as Record<string, unknown>[]
@@ -178,26 +214,27 @@ Deno.serve(async (req: Request) => {
       Number(planRecord.bonusLessons ?? 0) +
       Number(planRecord.carryOverLessons ?? 0)
 
-    // Messaggi dal cliente (tabella separata)
+    // Messaggi tra il cliente e il SUO trainer (tabella separata): solo le righe del
+    // trainer a cui appartiene il link, mai quelle scritte da altri account
     const { data: messages } = await supabase
       .from('client_messages')
       .select('id, sender, text, type, lesson_id, created_at, read, delivered_at')
       .eq('client_token', token)
+      .eq('user_id', foundUserId)
       .order('created_at', { ascending: true })
 
+    // Al portale arriva solo quello che mostra: nome e primo nome del cliente, quale
+    // percorso è in corso e da quando. Cognome, email e prezzo non servono al portale.
     return json({
       client: {
         name: foundClient.name,
         firstName: foundClient.firstName,
-        lastName: foundClient.lastName,
-        email: foundClient.email,
       },
       lessons,
       plan: activePlan
         ? {
-            id: planRecord.id,
+            id: idText(planRecord.id),
             startDate: planRecord.startDate,
-            totalPrice: planRecord.totalPrice,
           }
         : null,
       package: pkg
@@ -208,7 +245,7 @@ Deno.serve(async (req: Request) => {
             perWeek: pkgRecord.perWeek,
           }
         : null,
-      messages: messages ?? [],
+      messages: (messages ?? []).map((m: Record<string, unknown>) => ({ ...m, id: idText(m.id) })),
     })
   }
 
@@ -289,6 +326,7 @@ Deno.serve(async (req: Request) => {
       .from('client_messages')
       .update({ delivered_at: now, read: true })
       .eq('client_token', token)
+      .eq('user_id', foundUserId)
       .eq('sender', 'trainer')
       .is('read', false)
     return json({ ok: true })
@@ -301,6 +339,7 @@ Deno.serve(async (req: Request) => {
       .from('client_messages')
       .update({ delivered_at: now })
       .eq('client_token', token)
+      .eq('user_id', foundUserId)
       .eq('sender', 'trainer')
       .is('delivered_at', null)
     return json({ ok: true })

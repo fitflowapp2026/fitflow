@@ -15,6 +15,25 @@
 --      apre la tabella a tutti.
 --   3. "Colonna"      user_app_state.app_data dovrebbe essere jsonb e
 --      updated_at un timestamp.
+--   4. "Vista o altro" viste e tabelle di altro tipo: di norma non ce ne sono.
+--      Una vista leggibile senza login, o una vista che salta le regole per
+--      riga (senza security_invoker), va fatta controllare. Lo stesso vale per
+--      una vista materializzata, una tabella esterna o una tabella divisa senza
+--      RLS che ogni account può leggere.
+--   5. "Funzione"     funzioni richiamabili con le chiavi dell'app: ci devono
+--      essere solo quelle note (per esempio sync_client_portal_links), e
+--      nessuna deve essere richiamabile da chi non ha fatto login.
+--   Nelle righe "Permessi" i permessi concessi solo su alcune colonne (dopo
+--   20261202090100_limits_and_grants.sql: inserimento e modifica dei
+--   messaggi) non compaiono: per quelli c'è supabase/checks/limiti_check.sql.
+--
+-- Dopo aver applicato la sezione «Alimentazione e allenamento»
+-- (20261130190000_coaching_section.sql) "RLS attiva?" deve dire SI anche per le
+-- quattro tabelle coaching_*, e tra le regole di coaching_docs quelle di INSERT,
+-- UPDATE e DELETE devono contenere left(doc, 4) <> 'log:' (i diari dei clienti dal
+-- browser si leggono soltanto).
+-- Questo controllo guarda solo le tabelle: per l'archivio dei file (le foto dei
+-- check-in) c'è supabase/checks/coaching_storage_check.sql.
 -- ════════════════════════════════════════════════════════════════════
 select *
 from (
@@ -74,5 +93,49 @@ from (
     ''::text
   from pg_publication_tables pt
   where pt.pubname = 'supabase_realtime' and pt.schemaname = 'public'
+
+  union all
+
+  select
+    6,
+    'Vista o altro'::text,
+    c.relname::text,
+    (case
+       when has_table_privilege('anon', c.oid, 'select') then 'leggibile senza login  <-- PERICOLO'
+       when c.relkind in ('m', 'f', 'p') and not c.relrowsecurity
+            and has_table_privilege('authenticated', c.oid, 'select')
+         then 'leggibile da ogni account, senza regole per riga  <-- CONTROLLARE'
+       when c.relkind = 'v'
+            and not coalesce(c.reloptions::text[] && array['security_invoker=true', 'security_invoker=on', 'security_invoker=1'], false)
+            and has_table_privilege('authenticated', c.oid, 'select')
+         then 'vista che salta le regole per riga  <-- CONTROLLARE'
+       else 'OK' end)::text,
+    ('tipo: ' || (case c.relkind when 'v' then 'vista' when 'm' then 'vista materializzata'
+                                 when 'f' then 'tabella esterna' when 'p' then 'tabella divisa' else c.relkind::text end)
+      || '   |   anon legge: ' || (case when has_table_privilege('anon', c.oid, 'select') then 'SI' else 'NO' end)
+      || '   |   authenticated legge: ' || (case when has_table_privilege('authenticated', c.oid, 'select') then 'SI' else 'NO' end)
+      || '   |   opzioni: ' || coalesce(array_to_string(c.reloptions, ', '), '-'))::text
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public' and c.relkind in ('v', 'm', 'f', 'p')
+
+  union all
+
+  select
+    7,
+    'Funzione'::text,
+    p.oid::regprocedure::text,
+    (case when has_function_privilege('anon', p.oid, 'execute')
+          then 'richiamabile senza login  <-- CONTROLLARE'
+          else 'non richiamabile senza login' end)::text,
+    ('richiamabile da authenticated: ' || (case when has_function_privilege('authenticated', p.oid, 'execute') then 'SI' else 'NO' end)
+      || '   |   security definer: ' || (case when p.prosecdef then 'SI' else 'NO' end)
+      || '   |   impostazioni: ' || coalesce(array_to_string(p.proconfig, ', '), '-'))::text
+  from pg_proc p
+  join pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = 'public'
+    and p.prorettype <> 'trigger'::regtype
+    -- le funzioni delle estensioni (pg_trgm e simili) non sono dell'app
+    and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
 ) as controllo_sicurezza
 order by ordine, tabella, valore;

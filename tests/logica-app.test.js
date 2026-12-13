@@ -21,8 +21,20 @@ const sandbox = {};
 vm.createContext(sandbox);
 vm.runInContext(`${extract('unione')}\n${extract('telefono')}\nthis.api = { mergeSnapshots, mergeCollection, mergeIdList, mergeSettings, stableStringify, normalizeItalianPhone };`, sandbox);
 const { mergeSnapshots, stableStringify, normalizeItalianPhone } = sandbox.api;
-vm.runInContext(`${extract('dati-completi')}\nthis.dati = { buildFullExport, emailMatchesAccount };`, sandbox);
-const { buildFullExport, emailMatchesAccount } = sandbox.dati;
+vm.runInContext(`${extract('dati-completi')}\nthis.dati = { buildFullExport, emailMatchesAccount, coachingPhotoPlan };`, sandbox);
+const { buildFullExport, emailMatchesAccount, coachingPhotoPlan } = sandbox.dati;
+sandbox.TextEncoder = TextEncoder;
+vm.runInContext(`${extract('archivio-zip')}\nthis.zip = { buildZip, zipCrc32 };`, sandbox);
+const { buildZip, zipCrc32 } = sandbox.zip;
+// La parte della copia che parla con il server (funzione coaching-access): qui il server è
+// finto, ogni prova decide come risponde (vedi `server`).
+let server = () => { throw new Error('server finto non impostato'); };
+let serverToken = 'login-di-prova';
+sandbox.atob = atob;
+sandbox.fetch = (url, options) => server(String(url), options || {});
+sandbox.__token = () => serverToken;
+vm.runInContext(`var GOOGLE_FN_BASE = '/.netlify/functions'; async function getFreshAuthToken() { return __token(); }\n${extract('copia-coaching')}\nthis.copia = { coachingExportEach, fetchCoachingExport, fetchCoachingPhotos, parallel: COACHING_EXPORT_PARALLEL };`, sandbox);
+const { coachingExportEach, fetchCoachingExport, fetchCoachingPhotos } = sandbox.copia;
 vm.runInContext(`${extract('incasso')}\nthis.incasso = { lessonRevenueValue, planPriceForRevenue, isFreeSessionLesson };`, sandbox);
 const { lessonRevenueValue } = sandbox.incasso;
 vm.runInContext(`${extract('google-attesa')}\nthis.attesa = { createGooglePendingStore };`, sandbox);
@@ -371,6 +383,349 @@ test('copia completa dei dati: dati mancanti non la fanno cadere', () => {
   assert.strictEqual(file.googleCalendar.connected, false);
 });
 
+// ── Sezione Alimentazione e allenamento nella copia completa ─────────
+const coachingData = () => ({
+  docs: [
+    { doc: 'base', data: { state: { foods: [{ id: 'riso' }] } }, updatedAt: '2026-11-30T10:00:00Z' },
+    { doc: 'client:c1', data: { client: { id: 'c1' }, published: [{ id: 'nutrition:c1' }], checkins: [{ id: 'k0', clientId: 'c1', date: '2026-10-01', weight: 62 }] } },
+    { doc: 'log:c1', data: { dailyLogs: [{ id: 'c1:2026-11-29', weight: 61 }], checkins: [
+      { id: 'k1', clientId: 'c1', date: '2026-11-15', byClient: true, photos: { fronte: 'fotoaaaa1', lato: 'fotoaaaa2', retro: 'fotoaaaa3' } },
+      { id: 'k2', clientId: 'c1', date: '2026-11-29', byClient: true, photos: { fronte: 'fotobbbb1' } },
+      { id: 'k3', clientId: 'c1', date: '2026-11-29', byClient: true, photos: { fronte: 'fotobbbb9' } }
+    ] } },
+    { doc: 'log:eliminato', data: { checkins: [{ id: 'k9', clientId: 'eliminato', date: '2026-09-01', photos: { fronte: 'fotozzzz1' } }] } }
+  ],
+  access: [{ clientId: 'c1', mustChange: false, createdAt: '2026-11-01T09:00:00Z', lastLoginAt: null, locked: false }],
+  consents: [{ clientId: 'c1', version: '2026-12-01', givenAt: '2026-11-02T08:00:00Z', withdrawnAt: null, current: true, history: [{ event: 'dato', version: '2026-12-01', at: '2026-11-02T08:00:00Z' }] }],
+  photos: [
+    { path: 'c1/fotoaaaa1-full', size: 45000, type: 'image/webp' },
+    { path: 'c1/fotoaaaa1-thumb', size: 5000, type: 'image/webp' },
+    { path: 'c1/fotoaaaa2-full', size: 45000, type: 'image/jpeg' },
+    { path: 'c1/fotobbbb1-full', size: 45000, type: 'image/webp' },
+    { path: 'c1/fotobbbb9-full', size: 45000, type: 'image/webp' },
+    { path: 'c1/orfana000-full', size: 45000, type: 'image/webp' },
+    { path: 'eliminato/fotozzzz1-full', size: 45000, type: 'image/webp' },
+    { path: 'senza-cartella-full', size: 1, type: 'image/webp' },
+    null
+  ]
+});
+
+test('copia completa dei dati: le foto dei check-in hanno un nome leggibile, cliente / data e posa', () => {
+  const plan = plain(coachingPhotoPlan(coachingData(), base().clients));
+  assert.deepStrictEqual(plan.map(photo => [photo.path, photo.file]), [
+    ['c1/fotoaaaa1-full', 'foto-check-in/Anna (c1)/2026-11-15 fronte.webp'],
+    ['c1/fotoaaaa2-full', 'foto-check-in/Anna (c1)/2026-11-15 lato.jpg'],
+    ['c1/fotobbbb1-full', 'foto-check-in/Anna (c1)/2026-11-29 fronte.webp'],
+    ['c1/fotobbbb9-full', 'foto-check-in/Anna (c1)/2026-11-29 fronte (2).webp'],
+    ['c1/orfana000-full', 'foto-check-in/Anna (c1)/senza-check-in/orfana000.webp'],
+    ['eliminato/fotozzzz1-full', 'foto-check-in/(eliminato)/2026-09-01 fronte.webp']
+  ], 'niente miniature; stesso giorno e stessa posa non si sovrascrivono; una foto senza check-in non va persa');
+  assert.deepStrictEqual(plan[0], { path: 'c1/fotoaaaa1-full', file: 'foto-check-in/Anna (c1)/2026-11-15 fronte.webp', clientId: 'c1', clientName: 'Anna', date: '2026-11-15', slot: 'fronte' });
+  assert.strictEqual(new Set(plan.map(photo => photo.file)).size, plan.length, 'nessun nome doppio');
+});
+
+test('copia completa dei dati: nomi di clienti e pose non possono uscire dalla cartella delle foto', () => {
+  const data = {
+    docs: [{ doc: 'log:c1', data: { checkins: [{ clientId: 'c1', date: '2026-11-15', photos: { '../../fuori': 'fotoaaaa1' } }, { clientId: 'c1', date: '../../../etc', photos: { lato: 'fotoaaaa2' } }] } }],
+    photos: [{ path: 'c1/fotoaaaa1-full', type: 'image/webp' }, { path: 'c1/fotoaaaa2-full', type: 'image/webp' }]
+  };
+  const plan = plain(coachingPhotoPlan(data, [{ id: 'c1', name: '..\\..//Mario: <Rossi>?' }]));
+  for (const photo of plan) {
+    assert.ok(photo.file.startsWith('foto-check-in/'), photo.file);
+    assert.ok(!photo.file.split('/').includes('..') && !/[\\:*?"<>|]/.test(photo.file), 'nome non sicuro: ' + photo.file);
+    assert.strictEqual(photo.file.split('/').length, photo.file.includes('senza-check-in') ? 4 : 3, 'profondità prevista: ' + photo.file);
+  }
+  assert.strictEqual(plan[1].file, 'foto-check-in/.. .. Mario Rossi (c1)/senza-check-in/fotoaaaa2.webp', 'una data non valida non diventa un nome di file');
+  assert.deepStrictEqual(plain(coachingPhotoPlan(null, null)), []);
+  assert.deepStrictEqual(plain(coachingPhotoPlan({ docs: 'x', photos: [{ path: 42 }, { path: '/x-full' }] }, [])), []);
+});
+
+test('copia completa dei dati: chi usa la sezione Alimentazione e allenamento trova anche quei dati', () => {
+  const coaching = coachingData();
+  coaching.photos = plain(coachingPhotoPlan(coaching, base().clients)).map(({ path, ...photo }) => photo);
+  const file = plain(buildFullExport({ snapshot: base(), messages: [], account: { id: 'u1', email: 'trainer@test' }, google: null, exportedAt: 'x', coaching }));
+  assert.deepStrictEqual(file.coaching.docs.map(doc => doc.doc), ['base', 'client:c1', 'log:c1', 'log:eliminato']);
+  assert.strictEqual(file.coaching.docs[2].data.dailyLogs[0].weight, 61, 'i documenti per intero');
+  assert.deepStrictEqual(file.coaching.clientAccess, [{ clientId: 'c1', mustChange: false, createdAt: '2026-11-01T09:00:00Z', lastLoginAt: null, locked: false, clientName: 'Anna' }]);
+  assert.deepStrictEqual(file.coaching.clientConsents.map(c => [c.clientName, c.givenAt, c.current, c.history.length]), [['Anna', '2026-11-02T08:00:00Z', true, 1]], 'la prova del consenso di ogni cliente');
+  assert.strictEqual(file.coaching.photos.length, 6);
+  assert.ok(file.coaching.photos.every(photo => photo.file.startsWith('foto-check-in/') && !('path' in photo)));
+  assert.ok(file.coaching.description.includes('foto-check-in'));
+  assert.deepStrictEqual(file.clients, base().clients, 'il resto della copia non cambia');
+  // chi non usa la sezione riceve lo stesso file di sempre
+  for (const none of [undefined, null]) {
+    const plainFile = plain(buildFullExport({ snapshot: base(), messages: [], account: null, google: null, exportedAt: 'x', coaching: none }));
+    assert.ok(!('coaching' in plainFile), 'nessuna voce in più senza la sezione');
+  }
+});
+
+test('copia completa dei dati: una foto di cui c\'è solo la miniatura entra nella copia, con «(miniatura)» nel nome', () => {
+  const data = coachingData();
+  // il «retro» del check-in del 15/11: la versione grande non è mai arrivata, la miniatura sì
+  data.photos.push({ path: 'c1/fotoaaaa3-thumb', size: 5000, type: 'image/webp' });
+  // una miniatura rimasta senza check-in, e una che nell'elenco viene PRIMA della sua versione grande
+  data.photos.push({ path: 'c1/orfana111-thumb', size: 4000, type: 'image/jpeg' });
+  data.photos.unshift({ path: 'c1/fotobbbb1-thumb', size: 5000, type: 'image/webp' });
+  const before = plain(coachingPhotoPlan(coachingData(), base().clients));
+  const plan = plain(coachingPhotoPlan(data, base().clients));
+  assert.deepStrictEqual(plan.filter(photo => photo.thumbnail), [
+    { path: 'c1/fotoaaaa3-thumb', file: 'foto-check-in/Anna (c1)/2026-11-15 retro (miniatura).webp', clientId: 'c1', clientName: 'Anna', date: '2026-11-15', slot: 'retro', thumbnail: true },
+    { path: 'c1/orfana111-thumb', file: 'foto-check-in/Anna (c1)/senza-check-in/orfana111 (miniatura).jpg', clientId: 'c1', clientName: 'Anna', date: '', slot: '', thumbnail: true }
+  ], 'le due foto che esistono solo in piccolo non vengono saltate');
+  assert.deepStrictEqual(plan.filter(photo => !photo.thumbnail), before, 'le foto a grandezza piena restano quelle di prima, senza segni in più');
+  assert.strictEqual(plan.length, before.length + 2, 'e vengono contate');
+  assert.ok(!plan.some(photo => photo.path === 'c1/fotoaaaa1-thumb' || photo.path === 'c1/fotobbbb1-thumb'), 'la miniatura di una foto che c\'è anche in grande non serve');
+  assert.strictEqual(new Set(plan.map(photo => photo.file)).size, plan.length, 'nessun nome doppio');
+  // due miniature con lo stesso giorno e la stessa posa non si sovrascrivono
+  const twins = plain(coachingPhotoPlan({
+    docs: [{ doc: 'log:c1', data: { checkins: [{ clientId: 'c1', date: '2026-11-15', photos: { lato: 'gemella01' } }, { clientId: 'c1', date: '2026-11-15', photos: { lato: 'gemella02' } }] } }],
+    photos: [{ path: 'c1/gemella01-thumb', type: 'image/webp' }, { path: 'c1/gemella02-thumb', type: 'image/webp' }]
+  }, base().clients));
+  assert.deepStrictEqual(twins.map(photo => photo.file), ['foto-check-in/Anna (c1)/2026-11-15 lato (miniatura).webp', 'foto-check-in/Anna (c1)/2026-11-15 lato (miniatura) (2).webp']);
+  // nel file dei dati la foto piccola è riconoscibile, e la descrizione dice che cosa vuol dire
+  data.photos = plan.map(({ path, ...photo }) => photo);
+  const file = plain(buildFullExport({ snapshot: base(), messages: [], account: null, google: null, exportedAt: 'x', coaching: data }));
+  assert.deepStrictEqual(file.coaching.photos.filter(photo => photo.thumbnail).map(photo => photo.file), plan.filter(photo => photo.thumbnail).map(photo => photo.file));
+  assert.ok(file.coaching.description.includes('(miniatura)'));
+});
+
+// ── La copia chiede documenti e foto al server ───────────────────────
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const answer = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+const photoBytes = text => ({ type: 'image/webp', data: Buffer.from(text).toString('base64') });
+
+test('copia completa dei dati: al primo errore non parte nessun\'altra richiesta, e si aspettano quelle in corso', async () => {
+  assert.strictEqual(sandbox.copia.parallel, 4);
+  const started = [];
+  const gates = new Map();
+  const handle = item => new Promise((resolve, reject) => { started.push(item); gates.set(item, { resolve, reject }); });
+  let settled = null;
+  const run = coachingExportEach(Array.from({ length: 40 }, (_, i) => i), handle).then(() => { settled = 'finita'; }, error => { settled = error; });
+  await flush();
+  assert.deepStrictEqual(started, [0, 1, 2, 3], 'quattro richieste per volta');
+  gates.get(0).resolve();
+  await flush();
+  assert.deepStrictEqual(started, [0, 1, 2, 3, 4], 'finita una, parte la successiva');
+  gates.get(1).reject(new Error('HTTP 500'));
+  await flush();
+  assert.strictEqual(settled, null, 'l\'errore non viene segnalato finché altre richieste sono in corso');
+  assert.deepStrictEqual(started, [0, 1, 2, 3, 4], 'dopo l\'errore non parte nessun\'altra richiesta');
+  gates.get(2).resolve();
+  gates.get(3).reject(new Error('un secondo errore'));
+  await flush();
+  assert.strictEqual(settled, null, 'ne resta ancora una in corso');
+  gates.get(4).resolve();
+  await run;
+  assert.strictEqual(settled && settled.message, 'HTTP 500', 'vale il primo errore');
+  await flush();
+  assert.deepStrictEqual(started, [0, 1, 2, 3, 4], 'delle 40 richieste ne sono partite 5: le altre 35 mai');
+
+  // senza errori si arriva in fondo, ogni elemento una volta sola e mai più di quattro insieme
+  let running = 0, most = 0;
+  const seen = [];
+  await coachingExportEach(Array.from({ length: 23 }, (_, i) => i), async item => {
+    running += 1; most = Math.max(most, running);
+    await flush();
+    seen.push(item); running -= 1;
+  });
+  assert.deepStrictEqual(seen.slice().sort((a, b) => a - b), Array.from({ length: 23 }, (_, i) => i));
+  assert.strictEqual(most, 4);
+  await coachingExportEach([], () => { throw new Error('non deve essere chiamata'); });
+  // un errore che non è un oggetto (o è vuoto) ferma comunque tutto
+  await assert.rejects(coachingExportEach([1, 2, 3], async () => { throw undefined; }), error => error === undefined);
+});
+
+test('copia completa dei dati: una foto si ritenta una volta se il server o la rete sbagliano; solo un vero 404 la dà per mancante', async () => {
+  // per ogni foto, le risposte del server una dopo l'altra
+  const script = {
+    'c1/buona-full': [() => answer(200, photoBytes('foto buona'))],
+    'c1/sparita-full': [() => answer(404, { error: 'Foto non trovata' })],
+    'c1/server-full': [() => answer(500, { error: 'Errore del server' }), () => answer(200, photoBytes('al secondo colpo'))],
+    'c1/rete-full': [() => { throw new TypeError('Failed to fetch'); }, () => answer(200, photoBytes('dopo la rete'))],
+    'c1/lenta-full': [() => answer(504, null), () => answer(404, { error: 'Foto non trovata' })],
+    'c1/vuota-full': [() => answer(200, { type: 'image/webp', data: '' })]
+  };
+  const requests = [];
+  server = async (url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push({ url, method: options.method, auth: options.headers.Authorization, action: body.action, path: body.path });
+    const next = script[body.path].shift();
+    assert.ok(next, 'richiesta in più per ' + body.path);
+    return next();
+  };
+  const plan = Object.keys(script).map((path, i) => ({ path, file: `foto-${i}.webp` }));
+  const progress = [];
+  const files = Array.from(await fetchCoachingPhotos(plan, done => progress.push(done)));
+  assert.deepStrictEqual(files.map(file => [file.name, Buffer.from(file.bytes).toString()]), [
+    ['foto-0.webp', 'foto buona'], ['foto-2.webp', 'al secondo colpo'], ['foto-3.webp', 'dopo la rete'], ['foto-5.webp', '']
+  ]);
+  assert.deepStrictEqual(plan.map(item => item.missing === true), [false, true, false, false, true, false], 'mancanti solo quelle per cui il server ha risposto «non esiste»');
+  assert.deepStrictEqual(progress, [1, 2, 3, 4, 5, 6], 'l\'avanzamento conta ogni foto una volta');
+  const count = path => requests.filter(request => request.path === path).length;
+  assert.deepStrictEqual(Object.keys({ ...script }).map(count), [1, 1, 2, 2, 2, 1], 'una seconda richiesta solo dopo un errore del server o della rete');
+  assert.ok(requests.every(request => request.url === '/.netlify/functions/coaching-access' && request.method === 'POST' && request.auth === 'Bearer login-di-prova' && request.action === 'export_photo'));
+});
+
+test('copia completa dei dati: se una foto non si riesce a scaricare la copia si ferma, non la dà per mancante', async () => {
+  const attempt = async responses => {
+    const requests = [];
+    server = async (url, options) => {
+      const path = JSON.parse(options.body).path;
+      requests.push(path);
+      if (path !== 'c1/guasta-full') return answer(200, photoBytes('ok'));
+      const next = responses.shift();
+      assert.ok(next, 'richiesta in più per la foto guasta');
+      return next();
+    };
+    const plan = [{ path: 'c1/guasta-full', file: 'guasta.webp' }, { path: 'c1/altra-full', file: 'altra.webp' }];
+    const progress = [];
+    let error = null;
+    try { await fetchCoachingPhotos(plan, done => progress.push(done)); } catch (caught) { error = caught; }
+    assert.ok(error, 'la copia deve fermarsi');
+    assert.ok(!('missing' in plan[0]), 'la foto non scaricata non risulta «non più in archivio»');
+    return { message: String(error.message), tries: requests.filter(path => path === 'c1/guasta-full').length };
+  };
+  // il server sbaglia due volte di fila, o la rete cade due volte: una sola seconda prova, poi basta
+  assert.deepStrictEqual(await attempt([() => answer(500, null), () => answer(502, null)]), { message: 'HTTP 502', tries: 2 });
+  assert.deepStrictEqual(await attempt([() => { throw new TypeError('Failed to fetch'); }, () => { throw new TypeError('Load failed'); }]), { message: 'Load failed', tries: 2 });
+  assert.deepStrictEqual(await attempt([() => answer(503, null), () => { throw new TypeError('Failed to fetch'); }]), { message: 'Failed to fetch', tries: 2 });
+  // una risposta precisa che non è «non esiste» (login scaduto, richiesta rifiutata): non si ritenta
+  assert.deepStrictEqual(await attempt([() => answer(401, { error: 'Unauthorized' })]), { message: 'HTTP 401', tries: 1 });
+  assert.deepStrictEqual(await attempt([() => answer(403, null)]), { message: 'HTTP 403', tries: 1 });
+  assert.deepStrictEqual(await attempt([() => answer(429, null)]), { message: 'HTTP 429', tries: 1 });
+  // una risposta «riuscita» ma senza la foto dentro non diventa un file vuoto nella copia
+  assert.deepStrictEqual(await attempt([() => answer(200, { type: 'image/webp' }), () => answer(200, null)]), { message: 'Risposta non valida', tries: 2 });
+  // senza login non parte nessuna richiesta
+  serverToken = '';
+  server = async () => { throw new Error('nessuna richiesta deve partire senza login'); };
+  await assert.rejects(fetchCoachingPhotos([{ path: 'c1/x-full', file: 'x.webp' }], () => {}), /Login richiesto/);
+  serverToken = 'login-di-prova';
+});
+
+test('copia completa dei dati: documenti letti uno per uno; un documento che non si legge ferma la copia', async () => {
+  const docs = { base: { state: {} }, 'client:c1': { client: { id: 'c1' } }, 'log:c1': { dailyLogs: [] }, 'client:eliminato-adesso': null };
+  let failing = '';
+  server = async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.action === 'export') return answer(200, { used: true, docs: Object.keys(docs), access: [{ clientId: 'c1' }], consents: [], photos: [{ path: 'c1/a-full' }] });
+    assert.strictEqual(body.action, 'export_doc');
+    if (body.doc === failing) return answer(500, { error: 'Errore del server' });
+    return docs[body.doc] ? answer(200, { doc: body.doc, data: docs[body.doc] }) : answer(404, { error: 'Documento non trovato' });
+  };
+  const found = await fetchCoachingExport();
+  assert.deepStrictEqual(Array.from(found.docs, doc => doc.doc), ['base', 'client:c1', 'log:c1'], 'nell\'ordine dell\'elenco; quello eliminato nel frattempo manca e basta');
+  assert.deepStrictEqual(plain([found.access, found.consents, found.photos]), [[{ clientId: 'c1' }], [], [{ path: 'c1/a-full' }]]);
+  failing = 'log:c1';
+  await assert.rejects(fetchCoachingExport(), /HTTP 500/, 'il diario di un cliente che non si legge non viene saltato in silenzio');
+  // account senza nulla nella sezione, o sito senza la funzione: nessun dato, nessun errore
+  server = async () => answer(200, { used: false });
+  assert.strictEqual(await fetchCoachingExport(), null);
+  server = async () => answer(404, null);
+  assert.strictEqual(await fetchCoachingExport(), null);
+  server = async () => answer(500, null);
+  await assert.rejects(fetchCoachingExport(), /HTTP 500/);
+});
+
+// Legge un archivio .zip come farebbe un programma qualsiasi: dall'indice in fondo
+function readZip(buffer) {
+  const end = buffer.length - 22;
+  assert.strictEqual(buffer.readUInt32LE(end), 0x06054b50, 'chiusura dell\'archivio');
+  const count = buffer.readUInt16LE(end + 10);
+  assert.strictEqual(buffer.readUInt16LE(end + 8), count);
+  let at = buffer.readUInt32LE(end + 16);
+  assert.strictEqual(at + buffer.readUInt32LE(end + 12), end, 'l\'indice sta tra i file e la chiusura');
+  const files = [];
+  for (let i = 0; i < count; i++) {
+    assert.strictEqual(buffer.readUInt32LE(at), 0x02014b50, 'voce dell\'indice');
+    const entry = {
+      madeBy: buffer.readUInt16LE(at + 4), needs: buffer.readUInt16LE(at + 6), attributes: buffer.readUInt32LE(at + 38),
+      flags: buffer.readUInt16LE(at + 8), method: buffer.readUInt16LE(at + 10),
+      time: buffer.readUInt16LE(at + 12), date: buffer.readUInt16LE(at + 14),
+      crc: buffer.readUInt32LE(at + 16), packed: buffer.readUInt32LE(at + 20), size: buffer.readUInt32LE(at + 24)
+    };
+    const nameLength = buffer.readUInt16LE(at + 28);
+    const local = buffer.readUInt32LE(at + 42);
+    entry.name = buffer.toString('utf8', at + 46, at + 46 + nameLength);
+    // l'intestazione davanti al file deve dire le stesse cose dell'indice
+    assert.strictEqual(buffer.readUInt32LE(local), 0x04034b50, 'intestazione del file');
+    assert.deepStrictEqual(
+      [buffer.readUInt16LE(local + 6), buffer.readUInt16LE(local + 8), buffer.readUInt32LE(local + 14), buffer.readUInt32LE(local + 18), buffer.readUInt32LE(local + 22), buffer.readUInt16LE(local + 26)],
+      [entry.flags, entry.method, entry.crc, entry.packed, entry.size, nameLength]
+    );
+    assert.strictEqual(buffer.toString('utf8', local + 30, local + 30 + nameLength), entry.name);
+    const start = local + 30 + nameLength + buffer.readUInt16LE(local + 28);
+    entry.data = buffer.subarray(start, start + entry.size);
+    files.push(entry);
+    at += 46 + nameLength + buffer.readUInt16LE(at + 30) + buffer.readUInt16LE(at + 32);
+  }
+  assert.strictEqual(at, end, 'l\'indice finisce dove comincia la chiusura');
+  return files;
+}
+
+test('archivio .zip: si rilegge per intero, con nomi accentati e contenuti identici', () => {
+  const zlib = require('zlib');
+  const random = require('crypto').randomBytes(70000);
+  const files = [
+    { name: 'fitflow-dati-completi-2026-12-01.json', bytes: new TextEncoder().encode(JSON.stringify({ città: 'Cantù', ok: true })) },
+    { name: 'foto-check-in/Niccolò Però (c1)/2026-11-15 fronte.webp', bytes: new Uint8Array(random) },
+    { name: 'foto-check-in/Niccolò Però (c1)/vuota.webp', bytes: new Uint8Array(0) }
+  ];
+  const parts = Array.from(buildZip(files, new Date(2026, 11, 1, 8, 30, 42)));
+  const archive = Buffer.concat(parts.map(part => Buffer.from(part.buffer, part.byteOffset, part.length)));
+  const read = readZip(archive);
+  assert.deepStrictEqual(read.map(entry => entry.name), files.map(file => file.name));
+  read.forEach((entry, i) => {
+    assert.ok(entry.data.equals(Buffer.from(files[i].bytes)), 'contenuto identico: ' + entry.name);
+    assert.strictEqual(entry.crc, zlib.crc32(Buffer.from(files[i].bytes)), 'somma di controllo: ' + entry.name);
+    assert.deepStrictEqual([entry.method, entry.packed, entry.flags & 0x0800], [0, files[i].bytes.length, 0x0800], 'non compresso, nomi in UTF-8');
+    assert.deepStrictEqual([entry.time, entry.date], [(8 << 11) | (30 << 5) | 21, ((2026 - 1980) << 9) | (12 << 5) | 1]);
+  });
+  assert.strictEqual(zipCrc32(new TextEncoder().encode('123456789')), 0xCBF43926, 'somma di controllo standard');
+  assert.strictEqual(readZip(Buffer.concat(Array.from(buildZip([])).map(part => Buffer.from(part)))).length, 0, 'anche vuoto è un archivio valido');
+  assert.throws(() => buildZip(Array.from({ length: 65536 }, (_, i) => ({ name: String(i), bytes: new Uint8Array(0) }))), /Troppi file/);
+});
+
+test('archivio .zip: risulta creato su UNIX, così il comando unzip di macOS e Linux estrae anche i nomi accentati', () => {
+  const os = require('os');
+  const { spawnSync } = require('child_process');
+  const files = [
+    { name: 'fitflow-dati-completi-2026-12-01.json', bytes: new TextEncoder().encode('{"città":"Cantù"}') },
+    { name: 'foto-check-in/Niccolò Però (c1)/2026-11-15 fronte.webp', bytes: new Uint8Array(require('crypto').randomBytes(3000)) },
+    { name: 'foto-check-in/Niccolò Però (c1)/2026-11-15 lato (miniatura).webp', bytes: new Uint8Array([1, 2, 3]) }
+  ];
+  const archive = Buffer.concat(Array.from(buildZip(files, new Date(2026, 11, 1, 8, 30, 42))).map(part => Buffer.from(part.buffer, part.byteOffset, part.length)));
+  for (const entry of readZip(archive)) {
+    // «creato su» = 3 (UNIX) nella metà alta, versione 2.0 in quella bassa. Con 0 (MS-DOS) unzip
+    // legge i nomi come scritti in un vecchio alfabeto DOS, anche se sono segnati come UTF-8.
+    assert.strictEqual(entry.madeBy, (3 << 8) | 20, entry.name);
+    assert.strictEqual(entry.needs, 20, entry.name);
+    // insieme servono i permessi: file normale, 644. Senza, unzip estrarrebbe file che non si aprono.
+    assert.strictEqual(entry.attributes, (0o100644 << 16) >>> 0, entry.name);
+  }
+  // …e la controprova con il programma vero, dove c'è
+  const probe = spawnSync('unzip', ['-v'], { encoding: 'utf8' });
+  if (probe.error || probe.status !== 0) {
+    console.log('       (su questo computer il comando unzip non c\'è: controprova saltata)');
+    return;
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'archivio-zip-'));
+  try {
+    const file = path.join(tmp, 'copia.zip');
+    fs.writeFileSync(file, archive);
+    const out = path.join(tmp, 'estratto');
+    const run = spawnSync('unzip', ['-q', '-o', file, '-d', out], { encoding: 'utf8' });
+    assert.strictEqual(run.status, 0, 'unzip non è riuscito a estrarre l\'archivio: ' + (run.stderr || run.stdout));
+    for (const item of files) {
+      const extracted = path.join(out, ...item.name.split('/'));
+      assert.ok(fs.existsSync(extracted), 'file non estratto: ' + item.name);
+      assert.ok(fs.readFileSync(extracted).equals(Buffer.from(item.bytes)), 'contenuto diverso: ' + item.name);
+      assert.ok(fs.statSync(extracted).mode & 0o400, 'il file estratto si deve poter leggere: ' + item.name);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("eliminazione account: la conferma vale solo con l'email dell'account", () => {
   assert.strictEqual(emailMatchesAccount('trainer@test', 'trainer@test'), true);
   assert.strictEqual(emailMatchesAccount('  Trainer@TEST ', 'trainer@test'), true, 'maiuscole e spazi attorno non contano');
@@ -381,10 +736,52 @@ test("eliminazione account: la conferma vale solo con l'email dell'account", () 
   assert.strictEqual(emailMatchesAccount(undefined, undefined), false);
 });
 
-let failed = 0;
-for (const [title, fn] of tests) {
-  try { fn(); console.log('  ok   ' + title); }
-  catch (error) { failed++; console.error('  NO   ' + title + '\n       ' + (error.message || error)); }
-}
-if (failed) { console.error(`\n${failed} prove fallite`); process.exit(1); }
-console.log(`\nTutte le ${tests.length} prove superate`);
+// Finestra a scorrimento sul telefono (attachSwipeClose): il trascinamento in giù la chiude solo se
+// è in cima; se è già scorsa verso il basso, trascinare la riporta su e non la chiude.
+test('finestra sul telefono: trascinare in giù la chiude solo se è già in cima', async () => {
+  const swipe = {};
+  vm.createContext(swipe);
+  swipe.setTimeout = setTimeout;
+  vm.runInContext(`class HTMLElement {}\nvar window = { innerWidth: 390, getComputedStyle: () => ({ overflowY: 'visible' }) };\n${extract('swipe')}\nthis.attachSwipeClose = attachSwipeClose; this.HTMLElement = HTMLElement;`, swipe);
+  for (const scrollTop of [500, 0]) {
+    const handlers = {};
+    const el = {
+      scrollTop,
+      style: {},
+      getBoundingClientRect: () => ({ top: 0 }),
+      addEventListener(type, handler) { (handlers[type] ||= []).push(handler); }
+    };
+    const target = Object.assign(new swipe.HTMLElement(), { closest: () => null, parentElement: el });
+    let closed = 0;
+    swipe.attachSwipeClose(el, () => { closed += 1; });
+    const fire = (type, clientY) => (handlers[type] || []).forEach(handler => handler({ target, touches: [{ clientY }], preventDefault() {} }));
+    fire('touchstart', 40);
+    fire('touchmove', 200);
+    fire('touchend', 200);
+    await new Promise(resolve => setTimeout(resolve, 260));
+    assert.strictEqual(closed, scrollTop > 0 ? 0 : 1, `scrollTop ${scrollTop}: chiusure ${closed}`);
+  }
+});
+
+// Agenda del giorno: gli orari liberi hanno un solo ascoltatore (quello di renderDayAgenda);
+// gestirli anche nell'ascoltatore generale fissava la lezione due volte.
+test('agenda del giorno: un orario libero ha un solo ascoltatore del clic', () => {
+  const start = html.indexOf('function initInteractionDelegation');
+  const wrap = html.indexOf("el.agendaWrap.addEventListener('click'", start);
+  assert.ok(start >= 0 && wrap > start, 'ascoltatore generale dell\'agenda non trovato');
+  const handler = html.slice(wrap, html.indexOf('});', wrap));
+  assert.ok(!handler.includes("closest('[data-slot-time]')"), 'l\'ascoltatore generale gestisce di nuovo gli orari liberi');
+  const day = html.indexOf('function renderDayAgenda');
+  const dayBody = html.slice(day, html.indexOf('\n    function ', day + 10));
+  assert.ok(/el\.agendaWrap\.querySelectorAll\('\[data-slot-time\]'\)[\s\S]{0,200}addLessonFromDaySlot/.test(dayBody), 'renderDayAgenda non lega più gli orari liberi');
+});
+
+(async () => {
+  let failed = 0;
+  for (const [title, fn] of tests) {
+    try { await fn(); console.log('  ok   ' + title); }
+    catch (error) { failed++; console.error('  NO   ' + title + '\n       ' + ((error && error.message) || error)); }
+  }
+  if (failed) { console.error(`\n${failed} prove fallite`); process.exit(1); }
+  console.log(`\nTutte le ${tests.length} prove superate`);
+})();

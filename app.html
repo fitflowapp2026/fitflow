@@ -1251,6 +1251,13 @@
       gap: 6px;
       align-content: start;
     }
+    /* Le lezioni restano dentro la colonna del loro giorno: un nome lungo va a capo invece di
+       coprire lo «Slot libero» del giorno dopo (un tocco sul bordo fissava lì una lezione) */
+    .agenda-week-cell { grid-template-columns: minmax(0, 1fr); min-width: 0; }
+    .agenda-week-cell .lesson-pill { min-width: 0; }
+    .lesson-pill strong { overflow-wrap: anywhere; word-break: break-word; }
+    .day-events { grid-template-columns: minmax(0, 1fr); }
+    @media (min-width: 901px) and (max-width: 1000px) { .day-add { display: none; } }
     .agenda-week-add {
       border: 1px dashed rgba(255,255,255,0.18);
       background: transparent;
@@ -3440,6 +3447,7 @@
         </button>
         <button class="btn btn-soft" id="openPackagesBtn" aria-label="Gestisci pacchetti">Pacchetti</button>
         <button class="btn btn-soft" id="openReportBtn" aria-label="Apri resoconto">Gestionale</button>
+        <a class="btn btn-soft" id="openCoachingBtn" href="/coaching/" style="display:none;text-decoration:none;" aria-label="Alimentazione e allenamento dei clienti">Alimentazione</a>
         <div style="position:relative;display:inline-flex;">
           <button class="btn btn-soft" id="openMessagesBtn" aria-label="Messaggi clienti" style="display:inline-flex;align-items:center;gap:6px;">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
@@ -4217,7 +4225,7 @@
 
         <div class="mini-card" id="yourDataCard">
           <div class="summary-row"><span>I tuoi dati</span><strong>Copia ed eliminazione</strong></div>
-          <div class="muted small">Puoi scaricare quando vuoi una copia completa di ciò che hai salvato in FitFlow: clienti, piani, lezioni, pacchetti, impostazioni e messaggi. Oppure puoi eliminare per sempre l'account con tutti i suoi dati. <a href="privacy.html" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline;">Privacy Policy</a></div>
+          <div class="muted small">Puoi scaricare quando vuoi una copia completa di ciò che hai salvato in FitFlow: clienti, piani, lezioni, pacchetti, impostazioni e messaggi. <span id="yourDataCoachingNote" style="display:none;">La copia comprende anche la sezione Alimentazione e allenamento: schede, piani, diari, check-in e foto dei tuoi clienti. </span>Oppure puoi eliminare per sempre l'account con tutti i suoi dati. <a href="privacy.html" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline;">Privacy Policy</a></div>
           <div class="inline-actions" style="margin-top:12px;">
             <button class="btn btn-soft" type="button" id="downloadAllDataBtn">Scarica tutti i miei dati</button>
             <button class="btn btn-danger" type="button" id="deleteAccountBtn">Elimina account</button>
@@ -4250,6 +4258,7 @@
           <ul style="margin:10px 0;padding-left:20px;display:grid;gap:6px;font-size:0.92rem;line-height:1.4;">
             <li id="deleteAccountCounts">Tutti i clienti, i piani, le lezioni e i pacchetti</li>
             <li>Tutti i messaggi scambiati con i clienti</li>
+            <li id="deleteAccountCoachingItem" style="display:none;">La sezione Alimentazione e allenamento: schede, piani, diari, check-in e foto dei tuoi clienti, e il loro accesso con password</li>
             <li>Il collegamento a Google Calendar: FitFlow non potrà più accedere al tuo calendario</li>
             <li>Il tuo profilo e il tuo accesso: con questa email e password non potrai più entrare</li>
             <li>I dati e le copie di backup salvati su questo dispositivo</li>
@@ -4523,9 +4532,16 @@
       savePromise: null,
       changeSeq: 0,           // cresce a ogni modifica ai dati
       allowLocalOnly: false,
-      hydrated: false,        // i dati del cloud sono stati caricati per l'utente attuale
+      hydrated: false,        // l'accesso dell'utente attuale è stato preparato (se i suoi dati sono stati davvero letti dal cloud lo dice getSyncMeta().owner)
       offlineOwner: null,     // id utente quando l'app è aperta senza rete con i dati salvati sul dispositivo
+      lastUserId: null,       // chi era collegato quando la sessione è finita senza «Esci»: le modifiche fatte dopo, senza nessuno collegato, sono sue (vedi saveState)
       deletingAccount: false, // eliminazione dell'account in corso: nessun invio e nessuno scaricamento
+      deletingFor: null,      // id di chi ha chiesto l'eliminazione: il blocco qui sopra vale solo finché resta collegato
+      deletionUnknown: false, // esito dell'eliminazione rimasto sconosciuto: lo si richiede al cloud appena possibile
+      deletionRecheckTimer: null, // con l'esito sconosciuto: il prossimo ricontrollo automatico (vedi scheduleDeletionRecheck)
+      noAnswer: false,        // una richiesta di dati al cloud non ha avuto risposta (rete): vedi syncNowFromButton
+      firstLoad: null,        // lettura del cloud in corso prima di un invio (vedi loadCloudBeforeSending)
+      coaching: false,        // la sezione «Alimentazione e allenamento» è attiva per questo account
       refreshing: false, lastRefreshCheck: 0,
       google: { connected: false, calendarId: '', calendarName: '', googleEmail: '', lastError: '', lastSyncAt: '', syncing: false },
       googleQueue: Promise.resolve()
@@ -5577,6 +5593,7 @@
         updateSyncBadge('Accesso negato');
         if (firstTime) showToast('Permesso negato dal cloud. Contatta il supporto.', 'error');
       } else if (kind === 'offline') {
+        cloud.noAnswer = true;
         updateSyncBadge('Offline — dati locali');
         if (firstTime) showToast('Nessuna connessione: le modifiche restano sul dispositivo e partono appena torna la rete.', 'warn');
       } else if (kind === 'server') {
@@ -5751,6 +5768,7 @@
       return null;
     }
 
+    const SYNC_PAUSE_TITLE = 'Controllo di sicurezza';
     function pauseSyncForReview(info = cloud.pauseInfo) {
       if (!info) return;
       cloud.syncPaused = true;
@@ -5759,7 +5777,7 @@
       updateSyncBadge('Sync in pausa — controllo richiesto');
       if (document.getElementById('confirmModalBackdrop')?.classList.contains('open')) return;
       showConfirm(
-        'Controllo di sicurezza',
+        SYNC_PAUSE_TITLE,
         `Su questo dispositivo risultano ${info.now.clients} clienti e ${info.now.lessons} lezioni; nell'ultima versione sincronizzata erano ${info.before.clients} clienti e ${info.before.lessons} lezioni. Per sicurezza non ho inviato nulla al cloud. Se li hai eliminati tu, conferma; altrimenti recupera i dati dal cloud.`,
         () => {
           cloud.massChangeConfirmed = true;
@@ -5771,6 +5789,21 @@
         () => { recoverFromCloud().catch(error => console.error(error)); },
         'Recupera dal cloud'
       );
+    }
+
+    /* Il controllo di sicurezza (la pausa, la sua finestra, una conferma già data) riguarda
+       i dati dell'account che era collegato: quando cambia chi è collegato non vale più
+       (vedi applySession). Togliere la pausa non manda nulla: al prossimo invio il controllo
+       si rifà da capo, sui dati di chi è collegato adesso. */
+    function clearSyncPause() {
+      cloud.syncPaused = false;
+      cloud.pauseInfo = null;
+      cloud.massChangeConfirmed = false;
+      const backdrop = document.getElementById('confirmModalBackdrop');
+      if (backdrop?.classList.contains('open') && document.getElementById('confirmModalTitle')?.textContent === SYNC_PAUSE_TITLE) {
+        backdrop.classList.remove('open');
+        unlockBodyScroll();
+      }
     }
 
     /* Rimette su questo dispositivo i dati del cloud (dopo il controllo di sicurezza).
@@ -5802,12 +5835,21 @@
       showToast('Dati recuperati dal cloud.', 'ok');
     }
 
+    /* Un nuovo tentativo più tardi, con un'attesa che cresce (5, 10, 20, 40 secondi, poi ogni
+       minuto). Si riprova quando c'è qualcosa da inviare, e anche senza modifiche finché i dati
+       dell'account collegato non sono stati letti dal cloud (primo caricamento non riuscito):
+       altrimenti l'app resterebbe vuota finché non si torna sull'app. Se si esce dall'account,
+       o ne entra un altro, il tentativo non parte. */
     function scheduleSyncRetry() {
       clearTimeout(cloud.retryTimer);
-      if (!cloud.user || !getSyncMeta().dirty || cloud.syncPaused) return;
+      if (!cloud.user || cloud.syncPaused) return;
+      const userId = cloud.user.id;
+      if (!getSyncMeta().dirty && getSyncMeta().owner === userId) return;
       cloud.retryDelay = Math.min(60000, (cloud.retryDelay || 2500) * 2);
       cloud.retryTimer = setTimeout(() => {
-        if (cloud.user && !cloud.saving) syncStateToCloud().catch(error => console.error(error));
+        if (cloud.user?.id !== userId || cloud.saving) return;
+        /* (senza i dati dell'account il tentativo è un caricamento, anche senza modifiche) */
+        syncStateToCloud(getSyncMeta().owner !== userId).catch(error => console.error(error));
       }, cloud.retryDelay);
     }
 
@@ -5843,10 +5885,48 @@
         if (!Array.isArray(data) || !data.length) return resolveCloudConflict();
         row = data[0];
       } else {
+        /* Qui l'archivio nel cloud viene creato (senza una versione da confrontare). Si può
+           fare solo se questo dispositivo ha letto il cloud per questo account e non ci ha
+           trovato nulla: lo dice meta.owner, che viene scritto solo da chi ha letto il
+           cloud. Altrimenti non parte nulla (di norma qui non si arriva nemmeno:
+           syncStateToCloud prima fa caricare i dati).
+           Non si crea nulla nemmeno mentre la richiesta di eliminazione di questo account
+           partita da qui è ancora aperta (_deletingAccountFor), anche se nel frattempo si è
+           usciti e rientrati: la funzione toglie prima l'archivio e per ultimo l'account, e
+           una creazione fatta in mezzo rimetterebbe online i dati che sta cancellando. Si
+           riprova più tardi: finita la richiesta, «eliminato» pulisce il dispositivo, altrimenti
+           la creazione può partire. */
+        if (meta.owner !== userId || _deletingAccountFor === userId) {
+          updateSyncBadge('In attesa del cloud');
+          return false;
+        }
+        /* …e solo se l'account esiste ancora. Di un account eliminato (da un altro
+           dispositivo, o da un'eliminazione di cui non è mai arrivata la risposta) nel
+           cloud non c'è più nulla, ma il login su questo dispositivo può valere ancora
+           per un po': ricreare l'archivio da qui rimetterebbe online i dati cancellati. */
+        const account = await askAccountExists(userId);
+        if (cloud.user?.id !== userId || cloud.deletingAccount) return false;
+        if (account.exists === false) {
+          accountIsGone(userId);
+          return false;
+        }
+        if (account.exists !== true) {
+          /* non si riesce a saperlo: adesso non si crea nulla, si riprova più tardi */
+          reportSyncError(account.error || new Error('Failed to fetch'), Number(account.error?.status) || 0);
+          return false;
+        }
+        /* «Crea», non «crea o sostituisci»: quello che questo dispositivo sa («nel cloud non
+           c'è nulla») può essere vecchio. Se intanto l'archivio è nato altrove (un altro
+           dispositivo, o un invio di prima di cui si è persa la risposta) il cloud rifiuta la
+           creazione (409) e si passa all'unione, come quando la versione è cambiata. */
         const { data, error, status } = await cloud.client
           .from('user_app_state')
-          .upsert({ user_id: userId, app_data: payload })
+          .insert({ user_id: userId, app_data: payload })
           .select('updated_at');
+        if (error && (status === 409 || String(error.code || '') === '23505')) {
+          if (cloud.user?.id !== userId || cloud.deletingAccount) return false;
+          return resolveCloudConflict();
+        }
         if (error) { reportSyncError(error, status); return false; }
         row = Array.isArray(data) ? data[0] : data;
       }
@@ -5870,7 +5950,9 @@
       if (error) { reportSyncError(error, status); return false; }
       if (cloud.user?.id !== userId || cloud.deletingAccount) return false;
       if (!data) {
-        /* Nel cloud non c'è più nulla per questo account: si ricrea da qui */
+        /* Nel cloud non c'è più nulla per questo account: si ricrea da qui. Lo fa il
+           prossimo giro di pushSnapshotOnce, che prima di creare l'archivio chiede al
+           cloud se l'account esiste ancora (se è stato eliminato, qui si pulisce tutto). */
         setSyncMeta({ owner: userId, syncedAt: null, dirty: true });
         cloud.savePending = true;
         return true;
@@ -5885,6 +5967,48 @@
       showToast('Dati uniti con le modifiche fatte da un altro dispositivo.', 'ok');
       cloud.savePending = true;
       return true;
+    }
+
+    /* ── Mai un invio «alla cieca» ────────────────────────────────────
+       I dati di questo dispositivo possono andare nel cloud solo se il dispositivo sa
+       che cosa c'è nel cloud per l'account collegato: lo dice getSyncMeta().owner, che
+       viene scritto solo dopo aver letto il cloud. Se il primo caricamento dopo
+       l'accesso non è riuscito (rete caduta, errore del server) o è stato saltato,
+       l'app resta aperta senza i dati dell'account, spesso vuota: un invio partito in
+       quel momento metterebbe quel poco al posto dell'archivio vero.
+       Quindi prima si carica, con lo stesso percorso dell'accesso
+       (hydrateStateFromCloud), e solo dopo si invia. Se non si riesce a caricare non
+       parte nulla e si riprova più tardi. Un caricamento alla volta per account: chi
+       arriva nel frattempo aspetta lo stesso.
+       Risponde true solo se, alla fine, sul dispositivo non resta nulla da inviare. */
+    function loadCloudBeforeSending() {
+      const userId = cloud.user.id;
+      if (cloud.firstLoad && cloud.firstLoad.userId === userId) return cloud.firstLoad.promise;
+      const entry = { userId, promise: null };
+      const report = {};
+      entry.promise = (async () => {
+        try {
+          await hydrateStateFromCloud({ announce: false, report });
+        } catch (error) {
+          console.error("[FitFlow] Caricamento prima dell'invio:", error);
+        } finally {
+          if (cloud.firstLoad === entry) cloud.firstLoad = null;
+        }
+        if (cloud.user?.id !== userId || cloud.deletingAccount) return false;
+        if (getSyncMeta().owner !== userId) {
+          /* Il cloud non ha risposto: non è partito nulla, si riprova più tardi */
+          scheduleSyncRetry();
+          return false;
+        }
+        if (!getSyncMeta().dirty) cloud.retryDelay = 0;
+        closeStaleModals();
+        renderAll();
+        /* Le modifiche fatte prima del caricamento non sono arrivate al cloud (sono state
+           messe da parte, vedi hydrateStateFromCloud): chi ha chiesto l'invio deve saperlo */
+        return !report.setAside && !getSyncMeta().dirty;
+      })();
+      cloud.firstLoad = entry;
+      return entry.promise;
     }
 
     async function syncStateToCloud(force = false) {
@@ -5902,6 +6026,9 @@
       }
       /* Niente di nuovo da inviare */
       if (!force && !getSyncMeta().dirty) return true;
+      /* Questo dispositivo non ha ancora letto dal cloud i dati di questo account:
+         non si invia nulla, prima si caricano (vedi loadCloudBeforeSending). */
+      if (getSyncMeta().owner !== cloud.user.id) return loadCloudBeforeSending();
       cloud.saving = true;
       updateSyncBadge('Sincronizzazione...');
       cloud.savePromise = (async () => {
@@ -5949,7 +6076,15 @@
       invalidateDerivedData();
       if (!_stateLoaded) return;
       cloud.changeSeq += 1;
-      setSyncMeta({ dirty: true, changedAt: new Date().toISOString() });
+      const change = { dirty: true, changedAt: new Date().toISOString() };
+      /* Modifiche fatte senza aver ancora letto dal cloud i dati dell'account in uso: si
+         segna di chi sono (typedBy), perché non finiscano mai in un altro account (vedi
+         applySession e hydrateStateFromCloud). In uso è chi è collegato o, se nessuno lo è,
+         chi lo era quando la sessione è finita senza «Esci». Solo la modalità «solo cache
+         locale» non segna nessuno. */
+      const typist = cloud.allowLocalOnly ? null : (cloud.user?.id || cloud.lastUserId || null);
+      if (typist && getSyncMeta().owner !== typist) change.typedBy = typist;
+      setSyncMeta(change);
       saveLocalState();
       saveUiState();
       scheduleDailyBackup();
@@ -6026,10 +6161,22 @@
       if (ensureShareTokens()) saveLocalState();
     }
 
+    /* Le modifiche fatte sul dispositivo prima di aver letto dal cloud i dati
+       dell'account non vengono inviate (vedi hydrateStateFromCloud): lo si dice, e si
+       dice dove ritrovarle. `saved` = la copia tra i backup automatici è riuscita. */
+    function tellChangesSetAside(saved, report) {
+      if (report) report.setAside = true;
+      showToast(saved
+        ? 'Le modifiche fatte prima che arrivassero i dati dal cloud sono tra i backup automatici di oggi.'
+        : 'Le modifiche fatte prima che arrivassero i dati dal cloud sono andate perse.', 'warn');
+    }
+
     /* Carica i dati dal cloud per l'utente attuale. Se sul dispositivo ci sono
        modifiche non ancora inviate (lavoro fatto senza rete, invio non riuscito)
-       NON vengono buttate: si uniscono a quelle del cloud e poi si inviano. */
-    async function hydrateStateFromCloud({ announce = true } = {}) {
+       NON vengono buttate: si uniscono a quelle del cloud e poi si inviano.
+       `report` (facoltativo): qui dentro viene scritto setAside = true quando delle
+       modifiche fatte prima del caricamento sono state messe da parte invece che inviate. */
+    async function hydrateStateFromCloud({ announce = true, report = null } = {}) {
       if (!cloud.client || !cloud.user || cloud.allowLocalOnly || cloud.deletingAccount) return false;
       const userId = cloud.user.id;
       if (announce) updateSyncBadge('Caricamento cloud...');
@@ -6055,6 +6202,7 @@
           showToast('Sessione scaduta — effettua di nuovo il login.', 'warn');
           requireLoginAgain();
         } else if (!status || isNetworkError(error)) {
+          cloud.noAnswer = true;
           updateSyncBadge('Offline — dati locali');
           if (announce) showToast('Nessuna connessione. Usando dati locali.', 'warn');
         } else {
@@ -6064,8 +6212,29 @@
         return false;
       }
 
+      /* Sul dispositivo ci sono modifiche fatte PRIMA di aver letto dal cloud i dati di
+         questo account (il primo caricamento non era riuscito, oppure l'app è stata usata
+         in «solo cache locale»). Qui sotto vengono sostituite dai dati del cloud, o tolte:
+         non essendo mai state confrontate con il cloud non si possono inviare. Ma non
+         devono sparire senza traccia: prima se ne salva una copia tra i backup automatici.
+         Solo se sono di questo account, o di nessuno («solo cache locale»): quelle scritte
+         da un altro account (typedBy, vedi saveState) non finiscono mai tra le sue copie. */
+      let setAside = null;   /* null = niente da mettere da parte; true/false = copia riuscita o no */
+      {
+        const before = getSyncMeta();
+        const typedData = state.clients.length > 0 || state.lessons.length > 0 || state.plans.length > 0;
+        const typedHere = !before.typedBy || before.typedBy === userId;
+        if (before.owner !== userId && before.dirty && typedHere && (data?.app_data || typedData)) {
+          /* (con un limite di tempo: una copia che non si riesce a scrivere non deve
+             lasciare l'app per sempre senza i dati dell'account) */
+          setAside = (await withTimeout(writeDailyBackup({ tag: 'prima-caricamento' }), 5000, false)) === true;
+          if (cloud.user?.id !== userId || cloud.deletingAccount) return false;
+        }
+      }
       const meta = getSyncMeta();
       const localIsMine = meta.owner === userId;
+      /* (un altro caricamento, finito mentre si salvava la copia, ha già sistemato e avvisato) */
+      if (localIsMine) setAside = null;
       if (data?.app_data) {
         /* Le modifiche locali contano solo se sul dispositivo ci sono davvero dei
            dati: un archivio locale vuoto (cache cancellata, errore) non deve mai
@@ -6079,7 +6248,7 @@
             const merged = mergeSnapshots(loadBaseSnapshot(), getSnapshot(), data.app_data);
             applySnapshot(merged);
             storeBaseSnapshot(JSON.stringify(data.app_data), data.app_data);
-            setSyncMeta({ owner: userId, syncedAt: data.updated_at, dirty: true });
+            setSyncMeta({ owner: userId, syncedAt: data.updated_at, dirty: true, typedBy: undefined });
             saveLocalState();
           }
           syncStateToCloud().catch(err => console.error(err));
@@ -6087,9 +6256,12 @@
         }
         applySnapshot(data.app_data);
         storeBaseSnapshot(JSON.stringify(data.app_data), data.app_data);
-        setSyncMeta({ owner: userId, syncedAt: data.updated_at, dirty: false, changedAt: null });
+        /* (da qui i dati del dispositivo sono di questo account: il segno di chi aveva scritto
+           prima, typedBy, non vale più; vedi saveState e applySession) */
+        setSyncMeta({ owner: userId, syncedAt: data.updated_at, dirty: false, changedAt: null, typedBy: undefined });
         saveLocalState();
         updateSyncBadge('Cloud caricato');
+        if (setAside !== null) tellChangesSetAside(setAside, report);
         /* Clienti senza link del portale (dati vecchi): si crea e si salva una volta sola */
         if (ensureShareTokens()) saveState();
         return true;
@@ -6097,13 +6269,17 @@
 
       /* Nessun dato nel cloud per questo account. Se sul dispositivo ci sono dati
          che non risultano suoi (rimasti da un altro accesso) NON vengono caricati
-         nel suo spazio: si riparte puliti, con i pacchetti di esempio. */
+         nel suo spazio: si riparte puliti, con i pacchetti di esempio.
+         L'archivio nel cloud lo crea l'invio qui sotto, che prima chiede al cloud se
+         l'account esiste ancora (vedi pushSnapshotOnce): di un account eliminato non si
+         ricrea nulla, e questo dispositivo viene pulito. */
       if (!localIsMine && (state.clients.length || state.lessons.length || state.plans.length)) {
         wipeLocalData();
         clearDailyBackups(userId);
+        if (setAside !== null) tellChangesSetAside(setAside, report);
       }
       if (!state.packages.length) state.packages = seedPackages();
-      setSyncMeta({ owner: userId, syncedAt: null, dirty: true, changedAt: new Date().toISOString() });
+      setSyncMeta({ owner: userId, syncedAt: null, dirty: true, changedAt: new Date().toISOString(), typedBy: undefined });
       saveLocalState();
       await syncStateToCloud();
       return false;
@@ -6113,7 +6289,7 @@
        cambiato qualcosa. Scarica tutto solo se la versione del cloud è diversa. */
     async function refreshFromCloudIfNewer({ force = false } = {}) {
       if (!cloud.client || !cloud.user || cloud.allowLocalOnly || !cloud.hydrated || cloud.deletingAccount) return false;
-      if (cloud.refreshing || cloud.saving) return false;
+      if (cloud.refreshing || cloud.saving || cloud.firstLoad) return false;
       const now = Date.now();
       if (!force && now - cloud.lastRefreshCheck < 15000) return false;
       cloud.lastRefreshCheck = now;
@@ -6127,7 +6303,10 @@
           .maybeSingle();
         if (error || cloud.user?.id !== userId || cloud.deletingAccount) return false;
         const meta = getSyncMeta();
-        if (data && meta.syncedAt && data.updated_at === meta.syncedAt) {
+        /* «Niente di nuovo» vale solo se i dati del dispositivo sono davvero quelli di
+           questo account, già letti dal cloud */
+        const known = meta.owner === userId;
+        if (data && known && meta.syncedAt && data.updated_at === meta.syncedAt) {
           if (meta.dirty) queueCloudSave(true);
           else if (cloud.lastErrorKind) { cloud.lastErrorKind = ''; updateSyncBadge('Cloud salvato'); }
           return false;
@@ -6136,6 +6315,12 @@
         if (isAnyModalOpen()) {
           setTimeout(() => refreshFromCloudIfNewer({ force: true }).catch(() => {}), 20000);
           return false;
+        }
+        if (!known) {
+          /* Il primo caricamento dopo l'accesso non era riuscito: lo si rifà adesso, come
+             prima di un invio (un solo caricamento per volta, schermo ridisegnato alla fine) */
+          await loadCloudBeforeSending();
+          return getSyncMeta().owner === userId;
         }
         const changed = await hydrateStateFromCloud({ announce: false });
         if (changed) renderAll();
@@ -6155,8 +6340,10 @@
         Object.keys(localStorage).filter(key => key.startsWith('dsworld_google_da_inviare_v1:')).forEach(key => localStorage.removeItem(key));
         sessionStorage.removeItem(SESSION_BACKUP_KEY);
       } catch (_) {}
+      /* (con i dati se ne va anche il segno di chi li aveva scritti: typedBy, vedi saveState) */
       _syncMeta = {};
       _baseSnapshotJson = null;
+      cloud.lastUserId = null;
       clearTimeout(cloud.saveTimer);
       clearTimeout(cloud.retryTimer);
       state.clients = [];
@@ -6178,19 +6365,44 @@
       return _sessionChain;
     }
 
+    /* Toglie il blocco messo durante l'eliminazione dell'account (cloud.deletingAccount) */
+    function liftDeletionBlock() {
+      cloud.deletingAccount = false;
+      cloud.deletingFor = null;
+      cloud.deletionUnknown = false;
+      clearTimeout(cloud.deletionRecheckTimer);
+      cloud.deletionRecheckTimer = null;
+    }
+
     async function applySession(session, event) {
       const previousUserId = cloud.user?.id || null;
       cloud.session = session || null;
       cloud.user = session?.user || null;
       const newUserId = cloud.user?.id || null;
+      /* Il blocco di un'eliminazione vale solo per chi l'ha chiesta, finché resta
+         collegato. Appena esce dall'account, o ne entra un altro, si toglie subito:
+         altrimenti l'accesso successivo si aprirebbe senza caricare i dati (il
+         caricamento qui sotto verrebbe saltato) e la prima modifica finirebbe al posto
+         dell'archivio che sta nel cloud. */
+      if (cloud.deletingAccount && newUserId !== cloud.deletingFor) liftDeletionBlock();
+      /* Anche il controllo di sicurezza sugli invii (pausa e sua finestra) riguarda i dati di
+         chi era collegato: se cambia chi è collegato non vale più (vedi clearSyncPause). */
+      if (previousUserId && previousUserId !== newUserId) clearSyncPause();
 
       if (!newUserId) {
         if (event === 'SIGNED_OUT') cloud.offlineOwner = null;
+        /* Sessione finita. Se non è stato con «Esci» (che pulisce il dispositivo) i dati
+           restano qui, e una modifica fatta da adesso, senza nessuno collegato, è ancora di
+           chi era collegato (vedi saveState). */
+        if (previousUserId) cloud.lastUserId = previousUserId;
         cloud.hydrated = false;
         clearTimeout(cloud.saveTimer);
         clearTimeout(cloud.retryTimer);
+        clearTimeout(cloud.deletionRecheckTimer);
         updateUserBadge();
         resetGoogleState();
+        cloud.coaching = false;
+        updateCoachingUi();
         updateSyncBadge(cloud.allowLocalOnly ? 'Solo cache locale' : cloud.offlineOwner ? 'Offline — dati locali' : 'Login richiesto');
         /* Rimuovi canale realtime se logout */
         if (_realtimeChannel && cloud.client) {
@@ -6205,9 +6417,12 @@
 
       cloud.offlineOwner = null;
       /* I dati salvati su questo dispositivo appartengono a un altro account
-         (uscita e accesso con un'altra email): non devono mai finire in questo. */
+         (uscita e accesso con un'altra email), oppure sono modifiche scritte da un altro
+         account prima che i suoi dati arrivassero dal cloud (typedBy, vedi saveState): non
+         devono mai finire in questo. Si tolgono, senza farne copie. */
       const localOwner = getSyncMeta().owner || null;
-      if ((localOwner && localOwner !== newUserId) || (previousUserId && previousUserId !== newUserId)) {
+      const localTypist = getSyncMeta().typedBy || null;
+      if ((localOwner && localOwner !== newUserId) || (localTypist && localTypist !== newUserId) || (previousUserId && previousUserId !== newUserId)) {
         wipeLocalData();
         clearDailyBackups(newUserId);
         cloud.hydrated = false;
@@ -6218,13 +6433,19 @@
          non si riscarica tutto. Eventuali novità arrivano da refreshFromCloudIfNewer. */
       if (previousUserId === newUserId && cloud.hydrated) return;
 
+      /* (un nuovo accesso: se il caricamento non riesce, i tentativi ripartono da 5 secondi) */
+      cloud.retryDelay = 0;
       await hydrateStateFromCloud();
       if (cloud.user?.id !== newUserId) return;
       cloud.hydrated = true;
+      /* Primo caricamento non riuscito: si riprova da sé, anche senza modifiche da inviare,
+         finché i dati non arrivano (vedi scheduleSyncRetry) */
+      if (getSyncMeta().owner !== newUserId) scheduleSyncRetry();
       migrateLegacyBackupHistory();
       renderAll();
       refreshUnreadMessages();
       initRealtimeMessages();
+      refreshCoachingAccess();
       await refreshGoogleStatus();
     }
 
@@ -6404,6 +6625,74 @@
       } finally {
         clearTimeout(timeoutId);
       }
+    }
+
+    /* ── Sezione «Alimentazione e allenamento» ───────────────────────
+       È un'app a parte, pubblicata sotto /coaching/: stesso sito, stesso
+       accesso, stessi clienti (li legge da user_app_state). Il collegamento
+       compare solo agli account per cui la sezione è attiva: lo dice la
+       tabella coaching_access su Supabase, che l'app può soltanto leggere.
+       Se la tabella non esiste o non risponde, la sezione resta nascosta e
+       il resto di FitFlow funziona come sempre. */
+    const COACHING_PATH = '/coaching/';
+
+    function coachingUrl(clientId) {
+      return COACHING_PATH + (clientId ? `clienti/${encodeURIComponent(clientId)}` : '');
+    }
+
+    function coachingLinkHtml(client, id) {
+      if (!cloud.coaching || !client) return '';
+      return `<a class="btn btn-soft btn-small" id="${id}" href="${escapeHtml(coachingUrl(client.id))}" style="text-decoration:none;" title="Piano alimentare, scheda di allenamento e check-in">🥗 Alimentazione</a>`;
+    }
+
+    /* Prima di passare all'altra sezione partono verso il cloud le ultime modifiche:
+       lì i clienti vengono letti dal cloud, e uno appena creato deve già esserci. */
+    function openCoaching(event) {
+      const link = event.currentTarget;
+      if (!link?.href || event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+      if (!cloud.user || !getSyncMeta().dirty) return;
+      event.preventDefault();
+      const go = () => { window.location.href = link.href; };
+      Promise.race([
+        syncStateToCloud(true),
+        new Promise(resolve => setTimeout(resolve, 4000))
+      ]).catch(() => {}).then(go);
+    }
+
+    function updateCoachingUi() {
+      /* Dove si parla di copia ed eliminazione dei dati, la sezione viene nominata solo a chi ce l'ha */
+      for (const id of ['yourDataCoachingNote', 'deleteAccountCoachingItem']) {
+        const note = document.getElementById(id);
+        if (note) note.style.display = cloud.coaching ? '' : 'none';
+      }
+      const link = document.getElementById('openCoachingBtn');
+      if (!link) return;
+      link.style.display = cloud.coaching ? '' : 'none';
+      if (!link.dataset.bound) {
+        link.addEventListener('click', openCoaching);
+        link.dataset.bound = '1';
+      }
+    }
+
+    async function refreshCoachingAccess() {
+      const userId = cloud.user?.id || null;
+      let active = false;
+      if (userId && cloud.client && !cloud.allowLocalOnly) {
+        try {
+          const { data, error } = await cloud.client
+            .from('coaching_access')
+            .select('user_id')
+            .eq('user_id', userId)
+            .maybeSingle();
+          active = !error && Boolean(data);
+        } catch (_) {
+          active = false;
+        }
+      }
+      if ((cloud.user?.id || null) !== userId || cloud.coaching === active) return;
+      cloud.coaching = active;
+      updateCoachingUi();
+      renderSelectedClient();
     }
 
     async function refreshGoogleStatus({ flush = true } = {}) {
@@ -7482,6 +7771,7 @@
     }
 
     /* ── Swipe-to-close for bottom sheet modals ─────────────── */
+    /* prova:swipe:inizio */
     function attachSwipeClose(el, onClose) {
       if (el._swipeAttached) return;
       el._swipeAttached = true;
@@ -7506,6 +7796,8 @@
       }
 
       function startedFromTopZone(target, touchY) {
+        /* finestra già scorsa verso il basso: trascinare in giù la riporta su, non la chiude */
+        if (el.scrollTop > 0) return false;
         if (!(target instanceof HTMLElement)) return false;
         if (target.closest(interactiveSelector)) return false;
         const scrollable = findScrollableAncestor(target);
@@ -7563,6 +7855,7 @@
         if (!isScrollableArea) e.preventDefault();
       }, { passive: false });
     }
+    /* prova:swipe:fine */
 
     /* ── Custom confirm dialog (replaces window.confirm) ─────── */
     /* tone: 'danger' (pulsante rosso, per ciò che cancella o sostituisce) oppure
@@ -7631,10 +7924,10 @@
       return `
         <strong>${escapeHtml(pkg.name)}</strong>
         <div class="pill-row" style="margin-top:10px;">
-          <span class="tag">${pkg.lessonsTotal} lezioni</span>
-          <span class="tag">${pkg.weeks} settimane</span>
-          <span class="tag">${pkg.perWeek} / settimana</span>
-          <span class="tag">${pkg.duration} min</span>
+          <span class="tag">${escapeHtml(String(pkg.lessonsTotal))} lezioni</span>
+          <span class="tag">${escapeHtml(String(pkg.weeks))} settimane</span>
+          <span class="tag">${escapeHtml(String(pkg.perWeek))} / settimana</span>
+          <span class="tag">${escapeHtml(String(pkg.duration))} min</span>
           <span class="tag">${formatCurrency(total)}</span>
           <span class="tag">${formatCurrency(unit)}/lez</span>
         </div>
@@ -7642,7 +7935,7 @@
     }
 
     function renderPackageOptions(select, selectedId) {
-      select.innerHTML = state.packages.map(pkg => `<option value="${pkg.id}" ${pkg.id === selectedId ? 'selected' : ''}>${escapeHtml(pkg.name)}</option>`).join('');
+      select.innerHTML = state.packages.map(pkg => `<option value="${escapeHtml(pkg.id)}" ${pkg.id === selectedId ? 'selected' : ''}>${escapeHtml(pkg.name)}</option>`).join('');
       if (!select.value && state.packages[0]) select.value = state.packages[0].id;
     }
 
@@ -8103,13 +8396,13 @@ function applyReportFilter() {
         return;
       }
       el.packageList.innerHTML = state.packages.map(pkg => `
-        <button class="package-card ${pkg.id === state.selectedPackageId ? 'active' : ''}" data-package-id="${pkg.id}" style="text-align:left;cursor:pointer;">
+        <button class="package-card ${pkg.id === state.selectedPackageId ? 'active' : ''}" data-package-id="${escapeHtml(pkg.id)}" style="text-align:left;cursor:pointer;">
           <strong>${escapeHtml(pkg.name)}</strong>
           <div class="pill-row" style="margin-top:10px;">
-            <span class="tag">${pkg.lessonsTotal} lez</span>
-            <span class="tag">${pkg.weeks} sett</span>
-            <span class="tag">${pkg.perWeek}/sett</span>
-            <span class="tag">${pkg.duration} min</span>
+            <span class="tag">${escapeHtml(String(pkg.lessonsTotal))} lez</span>
+            <span class="tag">${escapeHtml(String(pkg.weeks))} sett</span>
+            <span class="tag">${escapeHtml(String(pkg.perWeek))}/sett</span>
+            <span class="tag">${escapeHtml(String(pkg.duration))} min</span>
             <span class="tag">${formatCurrency(pkg.totalPrice || 0)}</span>
           </div>
         </button>
@@ -8272,13 +8565,13 @@ function applyReportFilter() {
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
             <label style="display:grid;gap:5px;">
               <span class="small muted">Orario</span>
-              <input type="time" id="pianificaTime" value="${selTime}"
+              <input type="time" id="pianificaTime" value="${escapeHtml(selTime)}"
                 style="height:44px;border-radius:12px;padding:0 12px;background:rgba(255,255,255,0.06);
                 border:1px solid rgba(255,255,255,0.12);color:var(--text);font-size:0.95rem;" />
             </label>
             <label style="display:grid;gap:5px;">
               <span class="small muted">Prima data</span>
-              <input type="date" id="pianificaStart" value="${selStart}"
+              <input type="date" id="pianificaStart" value="${escapeHtml(selStart)}"
                 style="height:44px;border-radius:12px;padding:0 12px;background:rgba(255,255,255,0.06);
                 border:1px solid rgba(255,255,255,0.12);color:var(--text);font-size:0.9rem;" />
             </label>
@@ -8557,7 +8850,7 @@ function applyReportFilter() {
             </div>
           </div>
           <div class="ops-alert-actions">
-            ${client ? `<button class="btn btn-ghost btn-small" data-ops-client="${client.id}">Apri</button>` : ''}
+            ${client ? `<button class="btn btn-ghost btn-small" data-ops-client="${escapeHtml(client.id)}">Apri</button>` : ''}
             <button class="btn btn-ghost btn-small" data-dismiss-alert="${escapeHtml(alert.alertId)}" title="Chiudi avviso">✕</button>
           </div>
         </div>`;
@@ -8595,7 +8888,7 @@ function applyReportFilter() {
       el_content.innerHTML = unpaidClients.map(client => {
         const statusLabel = getPaymentStatusLabel(client.paymentStatus || 'unpaid');
         const modeLabel = client.paymentMode === 'installments'
-          ? ` · Rate ${client.installmentsPaid || 0}/${client.installmentsTotal || 2}`
+          ? ` · Rate ${escapeHtml(String(client.installmentsPaid || 0))}/${escapeHtml(String(client.installmentsTotal || 2))}`
           : '';
         const plan = getActivePlan(client.id);
         const pkg = getPackage(plan?.packageId);
@@ -8607,7 +8900,7 @@ function applyReportFilter() {
               <div class="ops-alert-text">${escapeHtml(statusLabel)}${modeLabel}${pkg ? ` · ${escapeHtml(pkg.name)}` : ''}</div>
             </div>
           </div>
-          <button class="btn btn-ghost btn-small" data-risk-client="${client.id}">Apri</button>
+          <button class="btn btn-ghost btn-small" data-risk-client="${escapeHtml(client.id)}">Apri</button>
         </div>`;
       }).join('');
       el_content.querySelectorAll('[data-risk-client]').forEach(btn => {
@@ -8625,7 +8918,7 @@ function applyReportFilter() {
       el.opsBoard.innerHTML = cards.map(item => `
         <button class="ops-card is-${item.tone}" type="button"
           data-action="${escapeHtml(item.action || 'noop')}"
-          ${item.clientId ? `data-client-id="${item.clientId}"` : ''}
+          ${item.clientId ? `data-client-id="${escapeHtml(item.clientId)}"` : ''}
           ${item.date ? `data-date="${item.date}"` : ''}>
           <div class="k">${escapeHtml(item.label)}</div>
           <div class="v">${escapeHtml(String(item.value || '—'))}</div>
@@ -8721,6 +9014,7 @@ function applyReportFilter() {
           <button class="btn btn-soft btn-small" id="bonusLessonsBtn" title="Aggiungi lezioni bonus al pacchetto">＋ Bonus</button>
           <button class="btn btn-soft btn-small" id="sharePortalBtn" title="Invia link portale al cliente">🔗 Portale</button>
           <button class="btn btn-ghost btn-small" id="regenPortalLinkBtn" title="Crea un nuovo link e disattiva quello attuale">⟳ Nuovo link</button>
+          ${coachingLinkHtml(client, 'coachingBtn')}
         </div>
         <div id="clientMessagesPanel" style="display:none;margin-top:4px;"></div>
       `;
@@ -8768,6 +9062,7 @@ function applyReportFilter() {
             <button class="btn btn-soft btn-small" id="mobileBonusLessonsBtn" type="button">＋ Bonus</button>
             <button class="btn btn-soft btn-small" id="mobileSharePortalBtn" type="button">🔗 Portale</button>
             <button class="btn btn-ghost btn-small" id="mobileRegenPortalLinkBtn" type="button" title="Crea un nuovo link e disattiva quello attuale">⟳ Nuovo link</button>
+            ${coachingLinkHtml(client, 'mobileCoachingBtn')}
             <button class="btn btn-soft btn-small" id="mobileMsgClientBtn" type="button" style="position:relative;">
               💬 Messaggi
               <span class="msg-badge" id="msgBadgeClientCard" style="top:-6px;right:-6px;">0</span>
@@ -8836,6 +9131,8 @@ function applyReportFilter() {
       /* Nuovo link: disattiva quello attuale (chiede conferma) */
       document.getElementById('regenPortalLinkBtn')?.addEventListener('click', () => confirmRegeneratePortalLink(client));
       document.getElementById('mobileRegenPortalLinkBtn')?.addEventListener('click', () => confirmRegeneratePortalLink(client));
+      document.getElementById('coachingBtn')?.addEventListener('click', openCoaching);
+      document.getElementById('mobileCoachingBtn')?.addEventListener('click', openCoaching);
 
       /* Carica messaggi del cliente */
       loadClientMessages(client);
@@ -8871,7 +9168,7 @@ function applyReportFilter() {
             const typeClass = alert.type === 'check' ? 'check' : alert.type === 'renewal' ? 'renewal' : alert.type === 'payment' ? 'payment' : 'followup';
             const client = getClient(alert.clientId);
             const title = client ? getClientFullName(client) : 'Cliente';
-            return `<button class="alert-chip ${typeClass}" data-alert-client="${alert.clientId}" style="text-align:left;cursor:pointer;border-right-color:rgba(255,255,255,0.06);border-top-color:rgba(255,255,255,0.06);border-bottom-color:rgba(255,255,255,0.06);" title="Apri cliente ${escapeHtml(title)}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(alert.text)}</span></button>`;
+            return `<button class="alert-chip ${typeClass}" data-alert-client="${escapeHtml(alert.clientId)}" style="text-align:left;cursor:pointer;border-right-color:rgba(255,255,255,0.06);border-top-color:rgba(255,255,255,0.06);border-bottom-color:rgba(255,255,255,0.06);" title="Apri cliente ${escapeHtml(title)}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(alert.text)}</span></button>`;
           }).join('')}
           ${hiddenCount && !state.heroAlertsExpanded ? `<div class="calendar-more">+${hiddenCount} altri avvisi disponibili</div>` : ''}
         </div>
@@ -8901,7 +9198,7 @@ function applyReportFilter() {
         const urgency = urgencyMap ? urgencyMap.get(client.id) : getClientUrgency(client);
         const revenue = activePlan ? formatCurrency(getPlanTotalPrice(activePlan, pkg, client)) : '—';
         return `
-          <div class="client-card ${client.id === state.selectedClientId ? 'active' : ''}" data-client-id="${client.id}" tabindex="0" role="button" aria-label="Apri cliente ${escapeHtml(getClientFullName(client))}" style="--i:${Math.min(idx, 12)}">
+          <div class="client-card ${client.id === state.selectedClientId ? 'active' : ''}" data-client-id="${escapeHtml(client.id)}" tabindex="0" role="button" aria-label="Apri cliente ${escapeHtml(getClientFullName(client))}" style="--i:${Math.min(idx, 12)}">
             <div class="client-meta-row">
               <div style="display:flex;gap:10px;align-items:center;min-width:0;flex:1 1 auto;">
                 <div class="avatar">${escapeHtml(initials(getClientFullName(client)))}</div>
@@ -9079,7 +9376,7 @@ function applyReportFilter() {
       }
       el.calendarQuickSearchResults.innerHTML = matches.map(client => {
         const pkg = getPackage(getActivePlan(client.id)?.packageId);
-        return `<button type="button" class="quick-search-item" data-quick-client="${client.id}">
+        return `<button type="button" class="quick-search-item" data-quick-client="${escapeHtml(client.id)}">
           <strong>${escapeHtml(getClientFullName(client))}</strong>
           <span class="muted small">${escapeHtml(pkg?.name || 'Senza pacchetto')}</span>
         </button>`;
@@ -9201,9 +9498,9 @@ function applyReportFilter() {
               .filter(item => String(item.time || '').slice(0, 2) === time.slice(0, 2));
             if (slotLessons.length) {
               const pills = slotLessons.map(lesson => `
-                <button type="button" class="wgm-pill status-${lesson.status}${lesson.duoGroupId ? ' duo' : ''}" data-lesson-id="${lesson.id}">
+                <button type="button" class="wgm-pill status-${escapeHtml(lesson.status)}${lesson.duoGroupId ? ' duo' : ''}" data-lesson-id="${escapeHtml(lesson.id)}">
                   <span class="wgm-pill-name">${escapeHtml(getLessonDisplayTitle(lesson))}</span>
-                  <span class="wgm-pill-time">${lesson.time}</span>
+                  <span class="wgm-pill-time">${escapeHtml(lesson.time)}</span>
                 </button>
               `).join('');
               weekHtml += `<div class="wgm-cell wgm-cell-busy">${pills}</div>`;
@@ -9242,9 +9539,9 @@ function applyReportFilter() {
                 <div class="agenda-week-cell" data-week-slot="${iso}|${time}">
                   ${slotLessons.length ? slotLessons.map(lesson => {
                     const isDuo = !!lesson.duoGroupId;
-                    return `<button type="button" class="lesson-pill agenda-inline-pill status-${lesson.status}${isDuo ? ' duo' : ''}" data-lesson-id="${lesson.id}">
+                    return `<button type="button" class="lesson-pill agenda-inline-pill status-${escapeHtml(lesson.status)}${isDuo ? ' duo' : ''}" data-lesson-id="${escapeHtml(lesson.id)}">
                       <strong>${isDuo ? '👥 ' : ''}${escapeHtml(getLessonDisplayTitle(lesson))}</strong>
-                      <span>${lesson.time}</span>
+                      <span>${escapeHtml(lesson.time)}</span>
                     </button>`;
                   }).join('') : (getExternalBusyOverlap({ date: iso, time, duration: 60 }) ? `<div class="lesson-pill agenda-inline-pill" style="opacity:.68;cursor:not-allowed;"><strong>OCCUPATO</strong><span>${time}</span></div>` : `<button type="button" class="agenda-week-add" data-add-slot="${iso}|${time}">Slot libero</button>`)}
                 </div>
@@ -9302,7 +9599,7 @@ function applyReportFilter() {
                     ? `${escapeHtml(getClientFullName(getClient(exactLesson.clientId)))} + ${escapeHtml(getClientFullName(getClient(duoPartnerAgenda.clientId)))}`
                     : escapeHtml(getLessonDisplayTitle(exactLesson));
                   return `
-                    <button class="day-slot exact${duoPartnerAgenda ? ' duo' : ''}" data-slot-lesson-id="${exactLesson.id}">
+                    <button class="day-slot exact${duoPartnerAgenda ? ' duo' : ''}" data-slot-lesson-id="${escapeHtml(exactLesson.id)}">
                       <div class="day-slot-main">
                         <div class="day-slot-time">${time} - ${endTime}${duoTagAgenda}</div>
                         <div class="day-slot-meta">${duoMetaAgenda}${exactLesson.note ? ` • ${escapeHtml(exactLesson.note)}` : ''}</div>
@@ -9316,10 +9613,10 @@ function applyReportFilter() {
                   const isHiddenDuoPartnerAgenda = overlapExactAgenda && overlapExactAgenda.duoGroupId && overlapExactAgenda.duoGroupId === overlappingLesson.duoGroupId;
                   if (isHiddenDuoPartnerAgenda) return '';
                   return `
-                    <button class="day-slot busy" data-slot-lesson-id="${overlappingLesson.id}">
+                    <button class="day-slot busy" data-slot-lesson-id="${escapeHtml(overlappingLesson.id)}">
                       <div class="day-slot-main">
                         <div class="day-slot-time">${time} - ${endTime}</div>
-                        <div class="day-slot-meta">Occupato da ${escapeHtml(getLessonDisplayTitle(overlappingLesson))} • ${overlappingLesson.time}</div>
+                        <div class="day-slot-meta">Occupato da ${escapeHtml(getLessonDisplayTitle(overlappingLesson))} • ${escapeHtml(overlappingLesson.time)}</div>
                       </div>
                       <span class="day-slot-state">Occupato</span>
                     </button>
@@ -9362,13 +9659,13 @@ function applyReportFilter() {
                 }).map(lesson => {
                   const statusText = lesson.status === 'done' ? 'Svolta' : lesson.status === 'cancelled' ? 'Annullata' : 'Programmata';
                   return `
-                    <button class="day-lesson-item" data-lesson-id="${lesson.id}">
+                    <button class="day-lesson-item" data-lesson-id="${escapeHtml(lesson.id)}">
                       <div class="day-lesson-main">
                         <strong>${escapeHtml(getLessonDisplayTitle(lesson) || 'Cliente')}</strong>
-                        <div class="day-lesson-meta">${lesson.time} • ${lesson.duration || 60} min${lesson.note ? ` • ${escapeHtml(lesson.note)}` : ''}</div>
+                        <div class="day-lesson-meta">${escapeHtml(lesson.time)} • ${escapeHtml(String(lesson.duration || 60))} min${lesson.note ? ` • ${escapeHtml(lesson.note)}` : ''}</div>
                       </div>
                       <div class="day-lesson-side">
-                        <span class="day-status-chip status-${lesson.status}">${statusText}</span>
+                        <span class="day-status-chip status-${escapeHtml(lesson.status)}">${statusText}</span>
                         <span class="muted small">Apri</span>
                       </div>
                     </button>
@@ -9463,9 +9760,9 @@ function applyReportFilter() {
                 const client = getClient(lesson.clientId);
                 const isDuo = !!lesson.duoGroupId;
                 return `
-                  <button class="lesson-pill status-${lesson.status}${isDuo ? ' duo' : ''}" data-lesson-id="${lesson.id}" title="${escapeHtml(getClientFullName(client) || '')}">
+                  <button class="lesson-pill status-${escapeHtml(lesson.status)}${isDuo ? ' duo' : ''}" data-lesson-id="${escapeHtml(lesson.id)}" title="${escapeHtml(getClientFullName(client) || '')}">
                     <strong>${isDuo ? '👥 ' : ''}${escapeHtml(getLessonDisplayTitle(lesson) || 'Cliente')}</strong>
-                    <span>${lesson.time}</span>
+                    <span>${escapeHtml(lesson.time)}</span>
                   </button>
                 `;
               }).join('') : ''}
@@ -9557,7 +9854,7 @@ function applyReportFilter() {
             ? `${escapeHtml(getClientFullName(getClient(exactLesson.clientId)))} + ${escapeHtml(getClientFullName(getClient(duoPartnerSlot.clientId)))}`
             : escapeHtml(getLessonDisplayTitle(exactLesson));
           return `
-            <button class="day-slot exact${duoPartnerSlot ? ' duo' : ''}" data-slot-lesson-id="${exactLesson.id}">
+            <button class="day-slot exact${duoPartnerSlot ? ' duo' : ''}" data-slot-lesson-id="${escapeHtml(exactLesson.id)}">
               <div class="day-slot-main">
                 <div class="day-slot-time">${time} - ${endTime}${duoTag}</div>
                 <div class="day-slot-meta">${duoMeta}${exactLesson.note ? ` • ${escapeHtml(exactLesson.note)}` : ''}</div>
@@ -9575,10 +9872,10 @@ function applyReportFilter() {
             return '';
           }
           return `
-            <button class="day-slot busy" data-slot-lesson-id="${overlappingLesson.id}">
+            <button class="day-slot busy" data-slot-lesson-id="${escapeHtml(overlappingLesson.id)}">
               <div class="day-slot-main">
                 <div class="day-slot-time">${time} - ${endTime}</div>
-                <div class="day-slot-meta">Occupato da ${escapeHtml(getLessonDisplayTitle(overlappingLesson))} • ${overlappingLesson.time}</div>
+                <div class="day-slot-meta">Occupato da ${escapeHtml(getLessonDisplayTitle(overlappingLesson))} • ${escapeHtml(overlappingLesson.time)}</div>
               </div>
               <span class="day-slot-state">Occupato</span>
             </button>
@@ -9634,13 +9931,13 @@ function applyReportFilter() {
         const client = getClient(lesson.clientId);
         const statusText = lesson.status === 'done' ? 'Svolta' : lesson.status === 'cancelled' ? 'Annullata' : 'Programmata';
         return `
-          <button class="day-lesson-item" data-lesson-id="${lesson.id}">
+          <button class="day-lesson-item" data-lesson-id="${escapeHtml(lesson.id)}">
             <div class="day-lesson-main">
               <strong>${escapeHtml(getLessonDisplayTitle(lesson) || 'Cliente')}</strong>
-              <div class="day-lesson-meta">${lesson.time} • ${lesson.duration || 60} min${lesson.note ? ` • ${escapeHtml(lesson.note)}` : ''}</div>
+              <div class="day-lesson-meta">${escapeHtml(lesson.time)} • ${escapeHtml(String(lesson.duration || 60))} min${lesson.note ? ` • ${escapeHtml(lesson.note)}` : ''}</div>
             </div>
             <div class="day-lesson-side">
-              <span class="day-status-chip status-${lesson.status}">${statusText}</span>
+              <span class="day-status-chip status-${escapeHtml(lesson.status)}">${statusText}</span>
               <span class="muted small">Apri</span>
             </div>
           </button>
@@ -9677,7 +9974,7 @@ function applyReportFilter() {
       el.timeModalSubtitle.textContent = `${getClientFullName(client) || 'Cliente'} • ${formatDateFancy(state.pendingAdd.date)}`;
       const suggestions = [...new Set([...getUsualTimes(state.pendingAdd.clientId), ...getDefaultTimes()])].slice(0, 8);
       el.timeManualInput.value = state.pendingTimeValue || '';
-      el.timeSuggestionChips.innerHTML = suggestions.map(time => `<button class="time-chip ${time === state.pendingTimeValue ? 'active' : ''}" data-time="${time}">${time}</button>`).join('');
+      el.timeSuggestionChips.innerHTML = suggestions.map(time => `<button class="time-chip ${time === state.pendingTimeValue ? 'active' : ''}" data-time="${escapeHtml(time)}">${escapeHtml(time)}</button>`).join('');
       el.timeSuggestionChips.querySelectorAll('[data-time]').forEach(button => {
         button.addEventListener('click', () => {
           state.pendingTimeValue = button.getAttribute('data-time');
@@ -9747,12 +10044,12 @@ function applyReportFilter() {
       el.lessonModalSubtitle.textContent = `${formatDateFancy(lesson.date)} • ${pkg?.duration || lesson.duration} min`;
       el.lessonTimeInput.value = lesson.time;
       el.lessonNoteInput.value = lesson.note || '';
-      el.lessonQuickTimes.innerHTML = quickTimes.map(time => `<button class="time-chip ${time === lesson.time ? 'active' : ''}" data-time="${time}">${time}</button>`).join('');
+      el.lessonQuickTimes.innerHTML = quickTimes.map(time => `<button class="time-chip ${time === lesson.time ? 'active' : ''}" data-time="${escapeHtml(time)}">${escapeHtml(time)}</button>`).join('');
       el.lessonQuickTimes.querySelectorAll('[data-time]').forEach(button => {
         button.addEventListener('click', () => applyLessonTime(button.getAttribute('data-time')));
       });
       el.rescheduleList.innerHTML = suggestions.length ? suggestions.map(item => `
-        <button class="suggestion-btn" data-date="${item.date}" data-time="${item.time}">${formatDateFancy(item.date)} • ${item.time}</button>
+        <button class="suggestion-btn" data-date="${escapeHtml(item.date)}" data-time="${escapeHtml(item.time)}">${formatDateFancy(item.date)} • ${escapeHtml(item.time)}</button>
       `).join('') : '<div class="empty" style="grid-column:1/-1;">Nessun suggerimento</div>';
       el.rescheduleList.querySelectorAll('[data-date]').forEach(button => {
         button.addEventListener('click', () => rescheduleCancelledLesson({ date: button.getAttribute('data-date'), time: button.getAttribute('data-time') }));
@@ -9773,7 +10070,7 @@ function applyReportFilter() {
         el.duoAddRow.style.display = 'grid';
         const otherClients = state.clients.filter(c => c.id !== lesson.clientId && getActivePlan(c.id));
         el.duoClientSelect.innerHTML = otherClients.length
-          ? otherClients.map(c => `<option value="${c.id}">${escapeHtml(getClientFullName(c))}</option>`).join('')
+          ? otherClients.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(getClientFullName(c))}</option>`).join('')
           : '<option value="">Nessun cliente con pacchetto attivo</option>';
         el.duoLinkBtn.disabled = !otherClients.length;
         el.duoLinkBtn.onclick = () => {
@@ -10114,7 +10411,7 @@ function applyReportFilter() {
             </div>
             <span class="tag ${badgeClass}">${escapeHtml(badgeLabel)}</span>
           </div>
-          <div class="inline-actions"><button class="btn btn-soft btn-small" data-report-client="${client.id}">Apri</button></div>
+          <div class="inline-actions"><button class="btn btn-soft btn-small" data-report-client="${escapeHtml(client.id)}">Apri</button></div>
         </div>`;
       }).join('') : '<div class="muted">Nessun inserimento</div>';
 
@@ -10167,7 +10464,7 @@ function applyReportFilter() {
       })));
       applyReportFilter();
       el.reportCancelRanking.innerHTML = cancelRows.length ? cancelRows.slice(0, 8).map(([name, count]) => `<div class="summary-row"><span>${escapeHtml(name)}</span><span class="tag red">${count}</span></div>`).join('') : '<div class="muted">Nessun annullamento</div>';
-      el.reportFollowups.innerHTML = convertedClients.length ? convertedClients.map(client => `<div class="summary-row"><span>${escapeHtml(getClientFullName(client))}</span><button class="btn btn-soft btn-small" data-report-client="${client.id}">Apri</button></div>`).join('') : '<div class="muted">Nessuna conversione da free session</div>';
+      el.reportFollowups.innerHTML = convertedClients.length ? convertedClients.map(client => `<div class="summary-row"><span>${escapeHtml(getClientFullName(client))}</span><button class="btn btn-soft btn-small" data-report-client="${escapeHtml(client.id)}">Apri</button></div>`).join('') : '<div class="muted">Nessuna conversione da free session</div>';
       document.querySelectorAll('[data-report-client]').forEach(button => {
         button.addEventListener('click', () => {
           selectClient(button.getAttribute('data-report-client'));
@@ -10491,7 +10788,7 @@ function applyReportFilter() {
       const today = todayISO();
       list.innerHTML = rows.map(row => {
         const label = row.day === today ? 'Oggi' : formatDateFancy(row.day);
-        const tag = row.tag === 'prima-import' ? ' · prima dell\'importazione' : row.tag === 'prima-ripristino' ? ' · prima del ripristino' : row.tag === 'prima-recupero' ? ' · prima del recupero dal cloud' : '';
+        const tag = row.tag === 'prima-import' ? ' · prima dell\'importazione' : row.tag === 'prima-ripristino' ? ' · prima del ripristino' : row.tag === 'prima-recupero' ? ' · prima del recupero dal cloud' : row.tag === 'prima-caricamento' ? ' · prima del caricamento dal cloud' : '';
         const time = new Date(row.savedAt).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
         return `<div class="summary-row" style="gap:10px;align-items:center;">
           <span>${escapeHtml(label)}${escapeHtml(tag)} · ${escapeHtml(time)}<br><span class="muted small">${Number(row.counts?.clients || 0)} clienti · ${Number(row.counts?.lessons || 0)} lezioni</span></span>
@@ -10649,6 +10946,14 @@ function applyReportFilter() {
     let _fullExportBusy = false;
     let _fullExportSavedAt = null;     /* quando è stata salvata l'ultima copia completa (finché l'app resta aperta) */
     let _deletingAccount = false;
+    /* Chi ha chiesto l'eliminazione in corso, per tutta la vita della richiesta (anche dopo
+       un'uscita e un rientro, quando il blocco cloud.deletingAccount è già stato tolto):
+       finché è aperta, l'archivio di quell'account non viene ricreato (vedi pushSnapshotOnce) */
+    let _deletingAccountFor = null;
+    /* Quante richieste di eliminazione partite da qui possono avere la funzione ancora al
+       lavoro (anche una richiesta già chiusa, vedi deleteAccountNow): il segno qui sopra si
+       toglie solo quando non ce n'è più nessuna */
+    let _deleteRequestsWorking = 0;
 
     /* Per le operazioni importanti: se il login è scaduto mentre l'app era aperta,
        prima lo rinnova (aspettando al massimo qualche secondo) */
@@ -10683,11 +10988,176 @@ function applyReportFilter() {
       throw new Error('Troppi messaggi');
     }
 
+    /* ── Sezione Alimentazione e allenamento nella copia completa ──────
+       I suoi dati stanno in tabelle a parte e le foto dei check-in in un archivio
+       a parte: si leggono tramite la funzione coaching-access, che li consegna
+       anche a un account per cui la sezione è stata disattivata (i dati restano suoi).
+       (Le funzioni tra i due segnaposto "prova:copia-coaching" vengono eseguite da
+       tests/logica-app.test.js: non spostare i segnaposto.) */
+    /* prova:copia-coaching:inizio */
+    const COACHING_EXPORT_PARALLEL = 4;
+
+    async function coachingExportCall(action, extra = {}) {
+      const token = await getFreshAuthToken();
+      if (!token) throw new Error('Login richiesto.');
+      return fetch(`${GOOGLE_FN_BASE}/coaching-access`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, ...extra })
+      });
+    }
+
+    /* Più richieste insieme, ma poche per volta. Al primo errore non ne parte nessun'altra:
+       si aspetta che finiscano quelle già in corso e solo allora si segnala l'errore.
+       Così, quando chi chiama lo riceve, nessuna richiesta è più al lavoro e nessun
+       avanzamento può arrivare in ritardo (prima le altre continuavano fino in fondo,
+       scaricando tutto per niente e lasciando spenti i pulsanti della copia). */
+    async function coachingExportEach(items, handle) {
+      let next = 0;
+      let failed = false;
+      let failure = null;
+      const worker = async () => {
+        while (!failed && next < items.length) {
+          try {
+            await handle(items[next++]);
+          } catch (error) {
+            /* conta il primo errore; gli altri lavori si fermano appena finito il loro giro */
+            if (!failed) { failed = true; failure = error; }
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(COACHING_EXPORT_PARALLEL, items.length) }, worker));
+      if (failed) throw failure;
+    }
+
+    /* Risponde null se l'account non ha nulla nella sezione (o il sito non ce l'ha) */
+    async function fetchCoachingExport() {
+      const first = await coachingExportCall('export');
+      if (first.status === 404) return null;
+      if (!first.ok) throw new Error(`HTTP ${first.status}`);
+      const index = await first.json();
+      if (!index || index.used !== true) return null;
+      const names = Array.isArray(index.docs) ? index.docs : [];
+      const docs = new Array(names.length).fill(null);
+      await coachingExportEach(names.map((name, at) => ({ name, at })), async ({ name, at }) => {
+        const res = await coachingExportCall('export_doc', { doc: name });
+        if (res.status === 404) return;   /* eliminato nel frattempo */
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        docs[at] = await res.json();
+      });
+      return {
+        docs: docs.filter(Boolean),
+        access: Array.isArray(index.access) ? index.access : [],
+        consents: Array.isArray(index.consents) ? index.consents : [],
+        photos: Array.isArray(index.photos) ? index.photos : []
+      };
+    }
+
+    /* Scarica le foto del piano (vedi coachingPhotoPlan). Una foto viene segnata come
+       «non più in archivio» SOLO quando il server dice in modo esplicito che non esiste
+       (risposta 404). Con qualunque altro problema la copia si ferma: una copia a cui
+       mancano foto senza che nessuno lo sappia è peggio di una copia da rifare.
+       Un errore del server (5xx) o della rete si ritenta una volta, sulla stessa foto. */
+    async function fetchCoachingPhotos(plan, onProgress) {
+      const files = new Array(plan.length).fill(null);
+      let done = 0;
+      /* Risponde con i byte della foto, oppure null se il server dice che non esiste più */
+      const download = async item => {
+        let problem = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let res;
+          try {
+            res = await coachingExportCall('export_photo', { path: item.path });
+            if (res.status === 404) return null;
+            if (res.ok) {
+              const body = await res.json();
+              if (!body || typeof body.data !== 'string') throw new Error('Risposta non valida');
+              return Uint8Array.from(atob(body.data), char => char.charCodeAt(0));
+            }
+          } catch (error) {
+            /* la richiesta non è arrivata in fondo (rete caduta, risposta illeggibile) */
+            problem = error;
+            continue;
+          }
+          problem = new Error(`HTTP ${res.status}`);
+          /* una risposta precisa (accesso scaduto, richiesta non valida): riprovare non serve */
+          if (res.status < 500) break;
+        }
+        throw problem;
+      };
+      await coachingExportEach(plan.map((item, at) => ({ item, at })), async ({ item, at }) => {
+        const bytes = await download(item);
+        if (bytes) files[at] = { name: item.file, bytes };
+        else item.missing = true;
+        onProgress(++done);
+      });
+      return files.filter(Boolean);
+    }
+    /* prova:copia-coaching:fine */
+
     /* (Le funzioni tra i due segnaposto "prova:dati-completi" vengono eseguite da
        tests/logica-app.test.js: non spostare i segnaposto.) */
     /* prova:dati-completi:inizio */
-    /* Il contenuto del file "tutti i miei dati" */
-    function buildFullExport({ snapshot, messages, account, google, exportedAt }) {
+    /* Le foto dei check-in da mettere nella copia: quelle a grandezza piena (le
+       miniature si ricavano da quelle), ognuna con un nome leggibile dentro il file
+       .zip: cartella del cliente, poi data del check-in e posa.
+       Una foto di cui in archivio c'è SOLO la miniatura (la versione grande non è mai
+       arrivata) non si salta: entra nella copia con «(miniatura)» nel nome, e viene
+       contata. È comunque una foto del cliente, e quella copia è tutto ciò che c'è. */
+    function coachingPhotoPlan(coaching, clients) {
+      const list = value => (Array.isArray(value) ? value : []);
+      const safe = text => String(text || '').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+      const names = new Map(list(clients).map(client => [
+        client.id,
+        safe(client.name || [client.firstName, client.lastName].filter(Boolean).join(' '))
+      ]));
+      /* a quale check-in appartiene ogni foto: lo dicono i documenti dei clienti */
+      const uses = new Map();
+      for (const doc of list(coaching?.docs)) {
+        for (const checkin of list(doc?.data?.checkins)) {
+          const photos = checkin && checkin.photos && typeof checkin.photos === 'object' ? checkin.photos : {};
+          for (const [slot, id] of Object.entries(photos)) {
+            const key = `${checkin.clientId}/${id}`;
+            if (typeof id === 'string' && id && !uses.has(key)) uses.set(key, { date: String(checkin.date || ''), slot });
+          }
+        }
+      }
+      /* i percorsi dell'elenco: «cliente/foto-full» oppure «cliente/foto-thumb» */
+      const parse = photo => {
+        const path = String(photo?.path || '');
+        const cut = path.indexOf('/');
+        const size = path.endsWith('-full') ? 'full' : path.endsWith('-thumb') ? 'thumb' : '';
+        if (cut <= 0 || !size) return null;
+        return { path, size, clientId: path.slice(0, cut), photoId: path.slice(cut + 1, -(size.length + 1)) };
+      };
+      const found = list(coaching?.photos).map(photo => ({ photo, at: parse(photo) })).filter(entry => entry.at);
+      /* di quali foto c'è la versione grande: per quelle la miniatura non serve */
+      const full = new Set(found.filter(entry => entry.at.size === 'full').map(entry => `${entry.at.clientId}/${entry.at.photoId}`));
+      const taken = new Set();
+      const plan = [];
+      for (const { photo, at } of found) {
+        const { path, clientId, photoId } = at;
+        const thumbnail = at.size === 'thumb';
+        if (thumbnail && full.has(`${clientId}/${photoId}`)) continue;
+        const use = uses.get(`${clientId}/${photoId}`);
+        const dated = Boolean(use) && /^\d{4}-\d{2}-\d{2}$/.test(use.date);
+        const folder = `foto-check-in/${[names.get(clientId), `(${safe(clientId)})`].filter(Boolean).join(' ')}`;
+        const base = `${dated ? `${use.date} ${safe(use.slot)}` : `senza-check-in/${safe(photoId)}`}${thumbnail ? ' (miniatura)' : ''}`;
+        const ext = photo.type === 'image/jpeg' ? 'jpg' : 'webp';
+        let file = `${folder}/${base}.${ext}`;
+        for (let n = 2; taken.has(file); n++) file = `${folder}/${base} (${n}).${ext}`;
+        taken.add(file);
+        plan.push({
+          path, file, clientId, clientName: names.get(clientId) || '', date: dated ? use.date : '', slot: dated ? use.slot : '',
+          ...(thumbnail ? { thumbnail: true } : {})
+        });
+      }
+      return plan;
+    }
+
+    /* Il contenuto del file "tutti i miei dati". "coaching" c'è solo per chi ha dati
+       nella sezione Alimentazione e allenamento: { docs, access, consents, photos } */
+    function buildFullExport({ snapshot, messages, account, google, exportedAt, coaching }) {
       const data = snapshot || {};
       const list = value => (Array.isArray(value) ? value : []);
       const clientNames = new Map(list(data.clients).map(client => [
@@ -10716,7 +11186,16 @@ function applyReportFilter() {
         dismissedAlerts: list(data.dismissedAlerts),
         settings: data.settings && typeof data.settings === 'object' ? data.settings : {},
         /* a ogni messaggio si aggiunge il nome del cliente, per poterlo leggere senza l'app */
-        messages: list(messages).map(message => ({ ...message, clientName: clientNames.get(message.client_id) || '' }))
+        messages: list(messages).map(message => ({ ...message, clientName: clientNames.get(message.client_id) || '' })),
+        ...(coaching ? {
+          coaching: {
+            description: 'Sezione Alimentazione e allenamento. "docs": il documento "base" (libreria e impostazioni), un documento "client:ID" per cliente (scheda, piani, pubblicazioni, revisioni) e un documento "log:ID" con ciò che il cliente ha registrato (pasti, peso, allenamenti, check-in). "clientAccess": gli accessi dei clienti al portale, senza password. "clientConsents": il consenso di ogni cliente al trattamento dei dati (versione del testo accettato, date, eventuale ritiro). "photos": le foto dei check-in, con il nome che hanno nella cartella foto-check-in di questo archivio; una foto di cui in archivio c\'era solo la versione piccola ha "(miniatura)" nel nome.',
+            docs: list(coaching.docs),
+            clientAccess: list(coaching.access).map(access => ({ ...access, clientName: clientNames.get(access.clientId) || '' })),
+            clientConsents: list(coaching.consents).map(consent => ({ ...consent, clientName: clientNames.get(consent.clientId) || '' })),
+            photos: list(coaching.photos)
+          }
+        } : {})
       };
     }
 
@@ -10727,14 +11206,95 @@ function applyReportFilter() {
     }
     /* prova:dati-completi:fine */
 
-    function setFullExportBusy(busy) {
+    /* prova:archivio-zip:inizio */
+    /* Un archivio .zip scritto a mano, senza compressione (le foto sono già compresse):
+       serve a consegnare in un file solo la copia dei dati e le foto dei check-in.
+       files: [{ name, bytes: Uint8Array }]. Risponde con i pezzi da passare a new Blob(). */
+    const ZIP_CRC_TABLE = (() => {
+      const table = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        table[n] = c >>> 0;
+      }
+      return table;
+    })();
+
+    function zipCrc32(bytes) {
+      let crc = 0xFFFFFFFF;
+      for (let i = 0; i < bytes.length; i++) crc = ZIP_CRC_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+      return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    function buildZip(files, when = new Date()) {
+      /* limiti del formato .zip classico: oltre servirebbe la variante a 64 bit */
+      const MAX_BYTES = 0xFFFFFFFF;
+      if (files.length > 0xFFFF) throw new Error('Troppi file per un solo archivio');
+      const encoder = new TextEncoder();
+      const time = ((when.getHours() << 11) | (when.getMinutes() << 5) | (when.getSeconds() >> 1)) & 0xFFFF;
+      const date = (((Math.max(1980, when.getFullYear()) - 1980) << 9) | ((when.getMonth() + 1) << 5) | when.getDate()) & 0xFFFF;
+      const parts = [];
+      const index = [];
+      let offset = 0;
+      for (const file of files) {
+        const name = encoder.encode(file.name);
+        const bytes = file.bytes;
+        const crc = zipCrc32(bytes);
+        const local = new DataView(new ArrayBuffer(30));
+        local.setUint32(0, 0x04034b50, true);
+        local.setUint16(4, 20, true);
+        local.setUint16(6, 0x0800, true);      /* nomi in UTF-8 */
+        local.setUint16(8, 0, true);           /* nessuna compressione */
+        local.setUint16(10, time, true);
+        local.setUint16(12, date, true);
+        local.setUint32(14, crc, true);
+        local.setUint32(18, bytes.length, true);
+        local.setUint32(22, bytes.length, true);
+        local.setUint16(26, name.length, true);
+        const entry = new DataView(new ArrayBuffer(46));
+        entry.setUint32(0, 0x02014b50, true);
+        /* «Creato su UNIX» (3), non su MS-DOS (0): altrimenti il comando unzip di macOS e
+           Linux legge i nomi come scritti in un vecchio alfabeto DOS e non riesce a
+           estrarre i file con lettere accentate («Niccolò»), anche se sono in UTF-8. */
+        entry.setUint16(4, (3 << 8) | 20, true);
+        entry.setUint16(6, 20, true);
+        entry.setUint16(8, 0x0800, true);
+        entry.setUint16(10, 0, true);
+        entry.setUint16(12, time, true);
+        entry.setUint16(14, date, true);
+        entry.setUint32(16, crc, true);
+        entry.setUint32(20, bytes.length, true);
+        entry.setUint32(24, bytes.length, true);
+        entry.setUint16(28, name.length, true);
+        /* permessi del file (lettura per tutti, scrittura per il proprietario): vanno
+           insieme a «creato su UNIX», altrimenti unzip estrarrebbe file che non si aprono */
+        entry.setUint32(38, (0o100644 << 16) >>> 0, true);
+        entry.setUint32(42, offset, true);     /* dove comincia il file nell'archivio */
+        index.push(new Uint8Array(entry.buffer), name);
+        parts.push(new Uint8Array(local.buffer), name, bytes);
+        offset += 30 + name.length + bytes.length;
+        if (offset > MAX_BYTES) throw new Error('Archivio troppo grande');
+      }
+      const indexSize = index.reduce((sum, part) => sum + part.length, 0);
+      if (offset + indexSize > MAX_BYTES) throw new Error('Archivio troppo grande');
+      const end = new DataView(new ArrayBuffer(22));
+      end.setUint32(0, 0x06054b50, true);
+      end.setUint16(8, files.length, true);
+      end.setUint16(10, files.length, true);
+      end.setUint32(12, indexSize, true);
+      end.setUint32(16, offset, true);
+      return [...parts, ...index, new Uint8Array(end.buffer)];
+    }
+    /* prova:archivio-zip:fine */
+
+    function setFullExportBusy(busy, label = 'Preparo la copia…') {
       _fullExportBusy = busy;
       ['downloadAllDataBtn', 'deleteAccountDownloadBtn'].forEach(id => {
         const button = document.getElementById(id);
         if (!button) return;
         button.disabled = busy;
         button.style.opacity = busy ? '0.45' : '';
-        button.textContent = busy ? 'Preparo la copia…' : 'Scarica tutti i miei dati';
+        button.textContent = busy ? label : 'Scarica tutti i miei dati';
       });
     }
 
@@ -10764,38 +11324,80 @@ function applyReportFilter() {
       return true;
     }
 
+    /* Ogni copia ha il suo numero. L'avanzamento («Scarico le foto… 3 di 40») vale solo
+       per la copia in corso: se arrivasse in ritardo da una copia già finita, o finita
+       male, non deve poter spegnere di nuovo i pulsanti né toccare una copia nuova. */
+    let _fullExportRun = 0;
+
     async function downloadAllData() {
       if (_fullExportBusy) return;
       if (!cloud.user || !cloud.client || cloud.allowLocalOnly) {
         showToast('Per scaricare anche i messaggi devi essere connesso: accedi e riprova.', 'warn');
         return;
       }
+      const run = ++_fullExportRun;
+      const progress = label => { if (run === _fullExportRun && _fullExportBusy) setFullExportBusy(true, label); };
       setFullExportBusy(true);
       let payload;
+      let blob;
+      let filename = `fitflow-dati-completi-${todayISO()}.json`;
       try {
         const messages = await fetchAllTrainerMessages();
+        const snapshot = getSnapshot();
+        /* Sezione Alimentazione e allenamento: dati e foto dei check-in, se l'account ne ha */
+        const coaching = await fetchCoachingExport();
+        let photoFiles = [];
+        if (coaching) {
+          const plan = coachingPhotoPlan(coaching, snapshot.clients);
+          if (plan.length) progress(`Scarico le foto… 0 di ${plan.length}`);
+          photoFiles = await fetchCoachingPhotos(plan, done => progress(`Scarico le foto… ${done} di ${plan.length}`));
+          coaching.photos = plan.map(({ path, ...photo }) => photo);
+        }
         payload = buildFullExport({
-          snapshot: getSnapshot(),
+          snapshot,
           messages,
           account: cloud.user,
           google: cloud.google,
-          exportedAt: new Date().toISOString()
+          exportedAt: new Date().toISOString(),
+          coaching
         });
+        const text = JSON.stringify(payload, null, 2);
+        if (photoFiles.length) {
+          /* con le foto la copia diventa un archivio .zip: dentro c'è lo stesso file .json più le foto */
+          blob = new Blob(buildZip([{ name: filename, bytes: new TextEncoder().encode(text) }, ...photoFiles]), { type: 'application/zip' });
+          filename = filename.replace(/\.json$/, '.zip');
+        } else {
+          blob = new Blob([text], { type: 'application/json' });
+        }
       } catch (error) {
         console.error('[FitFlow] Copia completa dei dati:', error?.message || error);
         showToast('Copia non riuscita: controlla la connessione e riprova.', 'error');
         return;
       } finally {
+        /* da qui questa copia non è più «quella in corso»: nessun suo avanzamento conta più */
+        if (run === _fullExportRun) _fullExportRun += 1;
         setFullExportBusy(false);
       }
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const filename = `fitflow-dati-completi-${todayISO()}.json`;
       const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+      let coachingNote = '';
+      if (payload.coaching) {
+        const sheets = payload.coaching.docs.filter(doc => String(doc?.doc || '').startsWith('client:')).length;
+        const saved = payload.coaching.photos.filter(photo => !photo.missing);
+        const photos = saved.length;
+        const missing = payload.coaching.photos.length - photos;
+        /* foto di cui in archivio c'era solo la versione piccola: nella copia ci sono, ma va detto */
+        const small = saved.filter(photo => photo.thumbnail).length;
+        const notes = [
+          small ? count(small, 'è solo una miniatura', 'sono solo miniature') : '',
+          missing ? `${count(missing, 'foto non era', 'foto non erano')} più in archivio` : ''
+        ].filter(Boolean).join('; ');
+        coachingNote = ` Comprende la sezione Alimentazione e allenamento: ${count(sheets, 'scheda cliente', 'schede clienti')} con piani, diari e check-in, e ${count(photos, 'foto', 'foto')} dei check-in${notes ? ` (${notes})` : ''}.`;
+      }
       /* Il salvataggio parte da un tocco: su iPhone il pannello di condivisione si
          apre solo in risposta a un tocco, non dopo l'attesa dello scaricamento. */
       showConfirm(
         'La tua copia è pronta',
-        `Contiene ${count(payload.clients.length, 'cliente', 'clienti')}, ${count(payload.plans.length, 'piano', 'piani')}, ${count(payload.lessons.length, 'lezione', 'lezioni')}, ${count(payload.packages.length, 'pacchetto', 'pacchetti')}, le tue impostazioni e ${count(payload.messages.length, 'messaggio', 'messaggi')}. Dentro ci sono i dati personali dei tuoi clienti: conserva il file in un posto sicuro.`,
+        `Contiene ${count(payload.clients.length, 'cliente', 'clienti')}, ${count(payload.plans.length, 'piano', 'piani')}, ${count(payload.lessons.length, 'lezione', 'lezioni')}, ${count(payload.packages.length, 'pacchetto', 'pacchetti')}, le tue impostazioni e ${count(payload.messages.length, 'messaggio', 'messaggi')}.${coachingNote} Dentro ci sono i dati personali dei tuoi clienti: conserva il file in un posto sicuro.`,
         async () => {
           const saved = await saveFileToDevice(blob, filename, 'FitFlow — i miei dati', 'Copia dei dati salvata.');
           if (saved) {
@@ -10870,18 +11472,28 @@ function applyReportFilter() {
       return Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(fallback), ms))]);
     }
 
-    /* true = l'account esiste ancora, false = non esiste più, null = non si riesce a saperlo.
+    /* Chiede al cloud se l'account collegato esiste ancora. In `exists`:
+       true = esiste ancora, false = non esiste più, null = non si riesce a saperlo
+       (in `error` il motivo, se il cloud ne ha dato uno).
        "Non esiste più" vale solo se il cloud lo dice in modo esplicito: una sessione
-       scaduta o la rete assente non bastano per cancellare i dati dal dispositivo. */
-    async function accountStillExists() {
+       scaduta o la rete assente non bastano per cancellare i dati dal dispositivo.
+       Con `userId`, "esiste" vale solo se la risposta riguarda proprio quell'account. */
+    async function askAccountExists(userId = null) {
       try {
         const { data, error } = await withTimeout(cloud.client.auth.getUser(), 10000, { data: null, error: null });
-        if (data?.user) return true;
+        if (data?.user) return { exists: !userId || data.user.id === userId ? true : null, error: null };
         const code = String(error?.code || '');
         const text = String(error?.message || '').toLowerCase();
-        if (code === 'user_not_found' || text.includes('user from sub claim')) return false;
-      } catch (_) {}
-      return null;
+        if (code === 'user_not_found' || text.includes('user from sub claim')) return { exists: false, error };
+        return { exists: null, error: error || null };
+      } catch (error) {
+        return { exists: null, error };
+      }
+    }
+
+    /* true = l'account esiste ancora, false = non esiste più, null = non si riesce a saperlo */
+    async function accountStillExists() {
+      return (await askAccountExists()).exists;
     }
 
     /* L'account non esiste più: se la chiusura normale della sessione non riesce
@@ -10895,35 +11507,94 @@ function applyReportFilter() {
       } catch (_) {}
     }
 
+    /* Quanto si aspetta la funzione che elimina l'account: più dei 60 secondi che la
+       piattaforma le concede. Quando l'attesa finisce la funzione di sicuro non sta più
+       lavorando, e solo allora «l'account esiste ancora» è una risposta definitiva.
+       (Prima si aspettava 30 secondi: con molte foto da eliminare l'app diceva «il tuo
+       account esiste ancora» mentre la funzione andava avanti e lo eliminava.) */
+    const DELETE_ACCOUNT_WAIT_MS = 75000;
+    /* Se non si riesce a sapere com'è andata si richiede ogni 10 secondi, al massimo 6 volte */
+    const DELETE_ACCOUNT_RECHECK_MS = 10000;
+    const DELETE_ACCOUNT_RECHECKS = 6;
+    const DELETE_ACCOUNT_STILL_THERE = "L'eliminazione non è stata completata e il tuo account esiste ancora. Riprova tra qualche minuto.";
+    const DELETE_ACCOUNT_PARTIAL = ' Una parte dei dati nel cloud potrebbe essere già stata cancellata: quelli su questo dispositivo sono intatti.';
+    const DELETE_ACCOUNT_UNKNOWN_TOAST = "Non so ancora se l'account è stato eliminato: i salvataggi nel cloud restano fermi. Ricontrollo in automatico ogni pochi minuti e quando torni sull'app; anche chiudere e riaprire l'app fa ripartire il controllo.";
+    /* Con l'esito rimasto sconosciuto, ogni quanto lo si richiede da sé (vedi scheduleDeletionRecheck) */
+    const DELETE_ACCOUNT_UNKNOWN_RECHECK_MS = 3 * 60 * 1000;
+
     async function deleteAccountNow(confirmEmail) {
       if (_deletingAccount || !cloud.client || !cloud.user) return;
+      /* Senza connessione la richiesta non può partire: lo si dice subito, senza fermare i
+         salvataggi e senza far aspettare (prima si restava un paio di minuti in attesa,
+         per poi non sapere com'era andata). */
+      if (navigator.onLine === false) {
+        showDeleteAccountError("Per eliminare l'account serve la connessione: controllala e riprova.");
+        return;
+      }
       _deletingAccount = true;
+      _deletingAccountFor = cloud.user.id;
       updateDeleteAccountButton();
       showDeleteAccountError('');
-      let outcome = 'failed';   /* 'deleted' | 'refused' | 'failed' | 'unknown' */
+      const userId = cloud.user.id;
+      /* un tentativo precedente era rimasto senza esito: lo stato del cloud dice ancora «in pausa» */
+      const wasUnknown = cloud.deletionUnknown && cloud.deletingFor === userId;
+      /* Il blocco dei salvataggi vale per chi ha chiesto l'eliminazione, finché resta
+         collegato: se esce dall'account (o ne entra un altro) lo toglie subito applySession.
+         Da quel momento questa richiesta non riguarda più chi è collegato: non deve più
+         toccare né il blocco né i dati del dispositivo. */
+      const stillMine = () => cloud.user?.id === userId && cloud.deletingAccount && cloud.deletingFor === userId;
+      let outcome = 'failed';   /* 'deleted' | 'refused' | 'failed' | 'unknown' | 'left' */
       let googleRevoked = null;
       let serverError = false;
+      /* La funzione può essere ancora al lavoro? Sì da quando la richiesta parte finché
+         non arriva la sua risposta, o finché non è passato tutto il tempo dell'attesa. */
+      let working = false;
+      let sent = false;
+      let answered = false;
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 30000);
+      let timeoutId = null;
       try {
         /* Mentre l'account viene eliminato nessun salvataggio deve partire verso il cloud */
         clearTimeout(cloud.saveTimer);
         clearTimeout(cloud.retryTimer);
         if (cloud.saving && cloud.savePromise) await cloud.savePromise.catch(() => {});
+        /* (mentre si aspettava si è usciti dall'account: da qui non parte nessuna richiesta) */
+        if (cloud.user?.id !== userId) throw new Error("uscita dall'account prima dell'invio");
         /* Da qui fino alla fine nessun invio e nessuno scaricamento (vedi
            cloud.deletingAccount): un salvataggio partito adesso potrebbe ricreare
            i dati nel cloud, o riscriverli su questo dispositivo dopo la pulizia.
-           L'invio appena concluso può aver fatto ripartire un timer: si ferma. */
+           L'invio appena concluso può aver fatto ripartire un timer: si ferma.
+           Accanto al blocco si segna chi l'ha chiesto (cloud.deletingFor). */
         cloud.deletingAccount = true;
+        cloud.deletingFor = userId;
+        cloud.deletionUnknown = false;
         clearTimeout(cloud.saveTimer);
         clearTimeout(cloud.retryTimer);
         const token = await getFreshAuthToken();
+        if (!stillMine()) throw new Error("uscita dall'account prima dell'invio");
+        /* L'attesa si conta da qui, da quando la richiesta parte davvero */
+        sent = true;
+        working = true;
+        _deleteRequestsWorking += 1;
+        timeoutId = setTimeout(() => {
+          if (working) _deleteRequestsWorking -= 1;
+          working = false;
+          controller.abort();
+          /* adesso questa funzione di sicuro non lavora più: se questa richiesta si è già chiusa
+             (uscita dall'account mentre si aspettava, vedi sotto) e nessun'altra richiesta può
+             avere la funzione ancora al lavoro, l'archivio si può ricreare */
+          if (!_deletingAccount && _deleteRequestsWorking === 0) _deletingAccountFor = null;
+        }, DELETE_ACCOUNT_WAIT_MS);
         const response = await fetch(`${GOOGLE_FN_BASE}/delete-account`, {
           method: 'POST',
           headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ confirmEmail }),
           signal: controller.signal
         });
+        /* È arrivata una risposta: comunque sia andata, la funzione ha finito */
+        if (working) _deleteRequestsWorking -= 1;
+        working = false;
+        answered = true;
         let payload = {};
         try { payload = await response.json(); } catch (_) { payload = {}; }
         if (response.ok && payload.ok === true) {
@@ -10937,30 +11608,167 @@ function applyReportFilter() {
       } catch (error) {
         console.error('[FitFlow] Eliminazione account:', error?.message || error);
       } finally {
-        clearTimeout(timeoutId);
+        /* Se la richiesta è caduta prima della risposta il timer resta acceso: segna il
+           momento in cui la funzione non può più essere al lavoro. */
+        if (!working) clearTimeout(timeoutId);
       }
       /* Nessuna risposta, oppure un errore: l'account potrebbe essere stato eliminato
-         lo stesso (rete caduta proprio alla fine). Si controlla, per non lasciare su
-         questo dispositivo i dati di un account che non esiste più. */
+         lo stesso (rete caduta proprio alla fine), oppure la funzione potrebbe essere
+         ancora al lavoro. Si chiede al cloud se l'account esiste, per non lasciare su
+         questo dispositivo i dati di un account che non esiste più. Ma le due risposte
+         non valgono uguale:
+           «non esiste più»  è definitiva sempre;
+           «esiste ancora»   lo è solo quando la funzione di sicuro non lavora più:
+                             finché può essere al lavoro, l'account potrebbe sparire
+                             un attimo dopo.
+         Finché non c'è una risposta definitiva i salvataggi verso il cloud restano
+         fermi (cloud.deletingAccount) e si richiede ogni 10 secondi. */
       if (outcome === 'failed') {
-        const exists = await accountStillExists();
-        if (exists === false) outcome = 'deleted';
-        else if (exists === null) outcome = 'unknown';
+        let rechecks = 0;
+        for (;;) {
+          /* Nel frattempo si è usciti dall'account (o è entrato un altro): la domanda non
+             riguarda più chi è collegato adesso, e il blocco dei salvataggi non è più di
+             questa richiesta (lo ha già tolto applySession). Ci si ferma subito, senza
+             aspettare la fine dell'attesa: dopo un'uscita il dispositivo è stato pulito e
+             non ha nulla da inviare, e chi rientra deve poter caricare i suoi dati. */
+          if (!stillMine()) { outcome = 'left'; break; }
+          /* conta se la funzione poteva essere al lavoro PRIMA di fare la domanda */
+          const over = !working;
+          const pause = new Promise(resolve => setTimeout(resolve, DELETE_ACCOUNT_RECHECK_MS));
+          const exists = await accountStillExists();
+          if (exists === false) { outcome = 'deleted'; break; }
+          if (over && exists === true) break;
+          /* finita l'attesa, al massimo altre 6 domande: poi ci si ferma senza sapere */
+          if (over && rechecks >= DELETE_ACCOUNT_RECHECKS) { outcome = 'unknown'; break; }
+          if (over) rechecks += 1;
+          showDeleteAccountError("Non riesco a sapere se l'eliminazione è riuscita: sto ricontrollando, lascia aperta l'app ancora un po'.");
+          await pause;
+        }
       }
-      if (outcome !== 'deleted') {
-        _deletingAccount = false;
-        cloud.deletingAccount = false;
-        updateDeleteAccountButton();
-        showDeleteAccountError(
-          outcome === 'refused' ? "L'email scritta non corrisponde a quella del tuo account."
-            : outcome === 'unknown' ? "Non riesco a sapere se l'eliminazione è riuscita: controlla la connessione e riprova."
-              : `L'eliminazione non è stata completata e il tuo account esiste ancora. Riprova tra qualche minuto.${serverError ? ' Una parte dei dati nel cloud potrebbe essere già stata cancellata: quelli su questo dispositivo sono intatti.' : ''}`
-        );
-        /* i salvataggi fermati qui sopra ripartono */
-        if (getSyncMeta().dirty) queueCloudSave(true);
+      /* L'esito riguarda chi ha chiesto l'eliminazione. «Eliminato» è vero comunque, ma se
+         intanto è collegato un ALTRO account il dispositivo non si tocca: quei dati non
+         sono di chi ha chiesto. Per ogni altro esito, se chi ha chiesto non è più collegato
+         (o è uscito e rientrato: il blocco non è più quello di questa richiesta) non
+         resta nulla da fare qui. */
+      if (outcome === 'deleted') {
+        if (cloud.user && cloud.user.id !== userId) outcome = 'left';
+      } else if (!stillMine()) {
+        outcome = 'left';
+      }
+      if (outcome === 'deleted') {
+        await finishAccountDeletion(googleRevoked);
         return;
       }
-      await finishAccountDeletion(googleRevoked);
+      _deletingAccount = false;
+      /* Chi ha chiesto resta segnato finché la funzione può essere al lavoro, per questa
+         richiesta o per una di prima: se si è usciti dall'account mentre la si aspettava, la
+         richiesta si chiude prima, ma la funzione può star ancora cancellando; lo toglie
+         allora la fine dell'attesa (qui sopra) dell'ultima richiesta ancora al lavoro. */
+      if (!_deletingAccount && _deleteRequestsWorking === 0) _deletingAccountFor = null;
+      updateDeleteAccountButton();
+      if (outcome === 'left') {
+        /* Il blocco lo ha già tolto applySession all'uscita dall'account; se è ancora
+           quello di questa richiesta, non serve più. */
+        if (cloud.deletingFor === userId) liftDeletionBlock();
+        showDeleteAccountError('');
+        return;
+      }
+      if (outcome === 'unknown') {
+        /* Non si sa se l'account esiste ancora: i salvataggi verso il cloud NON
+           ripartono (il blocco resta acceso). Se l'account fosse stato eliminato, un
+           invio partito adesso ricreerebbe i suoi dati nel cloud.
+           Ma non ci si ferma qui per sempre: lo si richiede al cloud (recheckUnknownDeletion)
+           da sé ogni 3 minuti, quando torna la connessione o si torna sull'app, e con
+           «Sincronizza ora» o «Riprova». Anche un nuovo tentativo, o chiudere e riaprire
+           l'app, chiarisce com'è andata. */
+        cloud.deletionUnknown = true;
+        scheduleDeletionRecheck();
+        showDeleteAccountError("Non riesco a sapere se l'eliminazione è riuscita. Finché non si sa, i salvataggi nel cloud restano fermi. Ricontrollo in automatico ogni pochi minuti e quando torni sull'app; anche chiudere e riaprire l'app fa ripartire il controllo.");
+        /* la finestra può essere stata chiusa nel frattempo: lo si dice anche fuori */
+        showToast(DELETE_ACCOUNT_UNKNOWN_TOAST, 'warn');
+        updateSyncBadge('Sync in pausa — eliminazione da verificare');
+        return;
+      }
+      liftDeletionBlock();
+      /* senza risposta (o con un errore del server) la funzione può essersi fermata a metà */
+      const partial = serverError || (sent && !answered);
+      showDeleteAccountError(
+        outcome === 'refused' ? "L'email scritta non corrisponde a quella del tuo account."
+          : `${DELETE_ACCOUNT_STILL_THERE}${partial ? DELETE_ACCOUNT_PARTIAL : ''}`
+      );
+      /* i salvataggi fermati qui sopra ripartono (e, se i dati dell'account non erano ancora
+         arrivati dal cloud, i tentativi di caricarli: vedi scheduleSyncRetry) */
+      if (wasUnknown) updateSyncBadge(getSyncMeta().dirty ? 'Sincronizzazione...' : 'Cloud salvato');
+      if (getSyncMeta().dirty) queueCloudSave(true);
+      else scheduleSyncRetry();
+    }
+
+    /* L'esito di un'eliminazione è rimasto sconosciuto (vedi deleteAccountNow) e i
+       salvataggi nel cloud sono fermi. Da sé ogni 3 minuti (scheduleDeletionRecheck),
+       quando torna la connessione, quando si torna sull'app e con «Sincronizza ora» o
+       «Riprova» (syncNowFromButton), si richiede al cloud se l'account esiste ancora.
+       (L'evento «rete tornata» spesso non arriva: wifi senza internet, rete del telefono
+       instabile.) L'attesa della funzione
+       è finita da un pezzo, quindi adesso tutte e due le risposte sono definitive:
+         «non esiste più»  → l'eliminazione era riuscita: il dispositivo va pulito;
+         «esiste ancora»   → non era riuscita: il blocco si toglie, caricamento e
+                             salvataggi ripartono.
+       Senza una risposta resta tutto com'è e si riprova alla prossima occasione. */
+    let _recheckingDeletion = false;
+    async function recheckUnknownDeletion() {
+      const userId = cloud.deletingFor;
+      const pending = () => Boolean(cloud.client) && Boolean(userId) && cloud.deletionUnknown && cloud.deletingAccount
+        && cloud.deletingFor === userId && cloud.user?.id === userId && !_deletingAccount;
+      if (_recheckingDeletion || !pending()) return;
+      _recheckingDeletion = true;
+      let exists = null;
+      try {
+        exists = (await askAccountExists(userId)).exists;
+      } finally {
+        _recheckingDeletion = false;
+      }
+      /* nessuna risposta, oppure nel frattempo è cambiato qualcosa (uscita dall'account,
+         nuovo tentativo di eliminazione): non si tocca nulla */
+      if (exists === null || !pending()) return;
+      if (exists === false) {
+        await finishAccountDeletion(null);
+        return;
+      }
+      liftDeletionBlock();
+      showDeleteAccountError(DELETE_ACCOUNT_STILL_THERE + DELETE_ACCOUNT_PARTIAL);
+      showToast("Il tuo account esiste ancora: i salvataggi nel cloud ripartono.", 'ok');
+      updateSyncBadge(getSyncMeta().dirty ? 'Sincronizzazione...' : 'Cloud salvato');
+      /* come quando torna la connessione: prima le novità dal cloud, poi gli invii rimasti fermi */
+      refreshFromCloudIfNewer({ force: true })
+        .then(() => syncStateToCloud())
+        .catch(error => console.error(error));
+    }
+
+    /* Il ricontrollo automatico, ogni 3 minuti finché l'esito resta sconosciuto. Si ferma da
+       sé quando il blocco viene tolto (liftDeletionBlock) o la sessione finisce (applySession). */
+    function scheduleDeletionRecheck() {
+      clearTimeout(cloud.deletionRecheckTimer);
+      cloud.deletionRecheckTimer = setTimeout(() => {
+        cloud.deletionRecheckTimer = null;
+        recheckUnknownDeletion()
+          .catch(error => console.error(error))
+          .then(() => { if (cloud.deletionUnknown && cloud.deletingAccount) scheduleDeletionRecheck(); });
+      }, DELETE_ACCOUNT_UNKNOWN_RECHECK_MS);
+    }
+
+    /* Il cloud dice che l'account collegato non esiste più (eliminato da un altro
+       dispositivo, o da un'eliminazione di cui non è mai arrivata la risposta), ma il
+       login salvato su questo dispositivo vale ancora per un po'. Qui non deve restare
+       nulla, come dopo un'eliminazione chiesta da qui: da subito non parte più nessun
+       invio e nessuno scaricamento, poi dispositivo pulito e schermata di accesso.
+       La pulizia prosegue da sola e NON va aspettata: chi chiama può trovarsi dentro la
+       gestione di un accesso (applySession), che la pulizia a sua volta aspetta. */
+    function accountIsGone(userId) {
+      if (cloud.user?.id !== userId || cloud.deletingAccount) return;
+      cloud.deletingAccount = true;
+      cloud.deletingFor = userId;
+      cloud.deletionUnknown = false;
+      finishAccountDeletion(null).catch(error => console.error('[FitFlow] Pulizia dopo account eliminato:', error));
     }
 
     /* Account eliminato: come all'uscita, su questo dispositivo non deve restare
@@ -10978,8 +11786,9 @@ function applyReportFilter() {
       if (!signedOut) removeStoredSession();
       await handleSession(null, 'SIGNED_OUT');
       _deletingAccount = false;
+      _deletingAccountFor = null;
       /* la sessione è chiusa: da qui invii e scaricamenti sono già fermi da soli */
-      cloud.deletingAccount = false;
+      liftDeletionBlock();
       _fullExportSavedAt = null;
       document.querySelectorAll('.modal-backdrop.open').forEach(backdrop => closeModal(backdrop.id));
       const input = document.getElementById('deleteAccountEmailInput');
@@ -11006,6 +11815,12 @@ function applyReportFilter() {
           if (parsed.packages && !Array.isArray(parsed.packages)) throw new Error('invalid');
           if (parsed.plans && !Array.isArray(parsed.plans)) throw new Error('invalid');
           if (parsed.lessons && !Array.isArray(parsed.lessons)) throw new Error('invalid');
+          /* Date e orari delle lezioni come li scrive l'app (2026-12-02, 09:30): un file con
+             altro al loro posto non è un backup di FitFlow e non va caricato */
+          const badLesson = lesson => lesson && typeof lesson === 'object' && (
+            (lesson.date && !/^\d{4}-\d{2}-\d{2}$/.test(String(lesson.date))) ||
+            (lesson.time != null && lesson.time !== '' && !/^\d{1,2}:\d{2}(:\d{2})?$/.test(String(lesson.time))));
+          if ((parsed.lessons || []).some(badLesson)) throw new Error('invalid');
         } catch (error) {
           console.error(error);
           showToast('Backup non valido.', 'error');
@@ -11214,6 +12029,39 @@ function applyReportFilter() {
       updateAuthMessage('Password aggiornata. Ora puoi accedere normalmente.');
       showToast('Password aggiornata.', 'ok');
       setAuthTab('login');
+    }
+
+    /* «Sincronizza ora» e «Riprova» (banner offline). Il messaggio dice com'è andata davvero:
+       «Ancora offline» solo se il cloud non ha risposto; se i dati del cloud sono arrivati,
+       nessun errore (le modifiche fatte prima, se c'erano, sono tra i backup: lo dice già il
+       loro avviso). Se l'esito di un'eliminazione dell'account è rimasto sconosciuto, prima
+       lo si richiede al cloud. */
+    async function syncNowFromButton() {
+      cloud.noAnswer = false;
+      if (cloud.deletionUnknown) await recheckUnknownDeletion();
+      /* i dati del cloud c'erano già prima di questo tocco? (serve a leggere bene l'invio in coda, qui sotto) */
+      const pressedBy = cloud.user ? cloud.user.id : null;
+      const loadedBefore = Boolean(pressedBy) && getSyncMeta().owner === pressedBy;
+      const ok = await syncStateToCloud(true);
+      if (ok) { showToast('Sincronizzazione completata.', 'ok'); return; }
+      /* nessuno collegato, «solo cache locale», o il controllo di sicurezza che ha riaperto
+         la sua domanda: sullo schermo c'è già quello che serve */
+      if (!cloud.client || !cloud.user || cloud.allowLocalOnly || cloud.syncPaused) return;
+      /* nel frattempo si è usciti ed è entrato un altro account: questo tocco riguardava quello di prima */
+      if (cloud.user.id !== pressedBy) return;
+      if (cloud.deletingAccount) {
+        /* eliminazione dell'account in corso (lo dice la sua finestra) o con esito ancora sconosciuto */
+        if (cloud.deletionUnknown) showToast(DELETE_ACCOUNT_UNKNOWN_TOAST, 'warn');
+        return;
+      }
+      if (cloud.noAnswer) { showToast('Ancora offline. Riprova più tardi.', 'error'); return; }
+      const meta = getSyncMeta();
+      /* (dati arrivati proprio con questo tocco e un invio già in coda: lo ha messo l'app dopo
+         il caricamento, per quello che ha sistemato da sé, come una lezione passata segnata
+         svolta; parte da sé. Se invece i dati c'erano già, l'invio di questo tocco non è
+         riuscito: lo si dice, anche se nel frattempo un'altra modifica si è messa in coda) */
+      if (meta.owner === cloud.user.id && (!meta.dirty || (!loadedBefore && cloud.saveTimer))) return;
+      showToast('Sincronizzazione non riuscita. Riprova più tardi.', 'error');
     }
 
     async function logoutCloud() {
@@ -11426,10 +12274,7 @@ function renderClientFormStickySummary() {
     ['trainerNameInput', 'trainerStudioInput', 'trainerWaTemplateInput'].forEach(id => {
       document.getElementById(id)?.addEventListener('input', updateTrainerProfilePreview);
     });
-    el.manualSyncBtn.addEventListener('click', async () => {
-      const ok = await syncStateToCloud(true);
-      if (ok) showToast('Sincronizzazione completata.');
-    });
+    el.manualSyncBtn.addEventListener('click', () => syncNowFromButton().catch(error => console.error(error)));
     el.connectGoogleBtn.addEventListener('click', startGoogleCalendarConnect);
     el.googleResyncBtn.addEventListener('click', () => syncAllLessonsToGoogle(true));
     el.disconnectGoogleBtn.addEventListener('click', disconnectGoogleCalendar);
@@ -11929,6 +12774,8 @@ function renderClientFormStickySummary() {
       }
       /* App di nuovo in primo piano: prende le novità fatte da altri dispositivi */
       recoverSessionIfOffline();
+      /* (se l'esito di un'eliminazione dell'account è rimasto sconosciuto, lo si richiede) */
+      recheckUnknownDeletion().catch(error => console.error(error));
       refreshFromCloudIfNewer().catch(error => console.error(error));
       /* ...e rimanda a Google le lezioni rimaste in sospeso */
       flushGooglePending();
@@ -11993,7 +12840,7 @@ function renderClientFormStickySummary() {
       stripItems.innerHTML = todayLessons.map(lesson => {
         const client = getClient(lesson.clientId);
         const name   = client ? getClientFullName(client).split(' ')[0] : 'Cliente';
-        return `<button class="today-lesson-chip status-${lesson.status}" data-lesson-id="${lesson.id}" type="button" aria-label="${escapeHtml(getClientFullName(client))} alle ${lesson.time}">
+        return `<button class="today-lesson-chip status-${escapeHtml(lesson.status)}" data-lesson-id="${escapeHtml(lesson.id)}" type="button" aria-label="${escapeHtml(getClientFullName(client))} alle ${escapeHtml(lesson.time)}">
           <span class="chip-time">${escapeHtml(lesson.time || '--:--')}</span>
           <span class="chip-name">${escapeHtml(name)}</span>
         </button>`;
@@ -12178,11 +13025,8 @@ function renderClientFormStickySummary() {
       if (el.agendaWrap && el.agendaWrap.dataset.bound !== 'true') {
         el.agendaWrap.dataset.bound = 'true';
         el.agendaWrap.addEventListener('click', event => {
-          const slotTime = event.target.closest('[data-slot-time]');
-          if (slotTime) {
-            addLessonFromDaySlot(state.selectedDay || todayISO(), slotTime.getAttribute('data-slot-time'));
-            return;
-          }
+          /* Gli orari liberi ([data-slot-time]) hanno già il loro ascoltatore in renderDayAgenda:
+             gestirli anche qui fissava la lezione due volte (la seconda mostrava un falso avviso) */
           const slotLesson = event.target.closest('[data-slot-lesson-id]');
           if (slotLesson) {
             openLessonModal(slotLesson.getAttribute('data-slot-lesson-id'));
@@ -12257,7 +13101,7 @@ function renderClientFormStickySummary() {
       const newSel = oldSel.cloneNode(false); // cloneNode(false) = solo elemento, senza figli
       oldSel.parentNode.replaceChild(newSel, oldSel);
       newSel.innerHTML = packages.map(p =>
-        `<option value="${p.id}">${escapeHtml(p.name)} — ${formatCurrency(p.totalPrice)}</option>`
+        `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} — ${formatCurrency(p.totalPrice)}</option>`
       ).join('');
 
       const oldPrice = document.getElementById('fscPriceInput');
@@ -12458,8 +13302,13 @@ function renderClientFormStickySummary() {
       }
       if (googleFlag === 'connected') {
         await refreshGoogleStatus();
-        if (cloud.google.connected) await syncAllLessonsToGoogle(false);
-        showToast('Google Calendar collegato.', 'ok');
+        /* «collegato» solo se il controllo appena fatto lo conferma davvero */
+        if (cloud.google.connected) {
+          await syncAllLessonsToGoogle(false);
+          showToast('Google Calendar collegato.', 'ok');
+        } else {
+          showToast('Connessione Google non riuscita.', 'error');
+        }
         clearUrlParams(['google']);
       } else if (googleFlag === 'disconnected') {
         resetGoogleState();
@@ -12604,11 +13453,10 @@ function renderClientFormStickySummary() {
       /* Offline retry button */
       const offlineRetryBtn = document.getElementById('offlineRetryBtn');
       if (offlineRetryBtn) {
-        offlineRetryBtn.addEventListener('click', async () => {
+        offlineRetryBtn.addEventListener('click', () => {
           document.getElementById('offlineBanner')?.classList.remove('show');
-          const ok = await syncStateToCloud(true);
-          if (ok) showToast('Sincronizzazione completata.', 'ok');
-          else showToast('Ancora offline. Riprova più tardi.', 'error');
+          /* il messaggio dipende da com'è andata davvero (vedi syncNowFromButton) */
+          return syncNowFromButton().catch(error => console.error(error));
         });
       }
 
@@ -12808,7 +13656,7 @@ function renderClientFormStickySummary() {
           <input id="trainerReplyInput" type="text" placeholder="Rispondi al cliente…"
             autocapitalize="sentences" autocorrect="off" enterkeyhint="send"
             style="flex:1;padding:10px 14px;background:#151515;border:1px solid rgba(255,255,255,0.08);color:#fff;border-radius:14px;font:inherit;font-size:0.88rem;outline:none;" />
-          <button class="btn btn-primary btn-small" onclick="sendTrainerReply('${escapeHtml(client.shareToken)}')">Invia</button>
+          <button class="btn btn-primary btn-small" onclick="sendTrainerReply()">Invia</button>
         </div>
       `;
       const rememberPanel = () => {
@@ -12887,6 +13735,8 @@ function renderClientFormStickySummary() {
       const input = document.getElementById('trainerReplyInput');
       const text = input?.value?.trim();
       if (!text) return;
+      /* il database accetta messaggi fino a 4000 caratteri: oltre si avvisa e il testo resta nel campo */
+      if (text.length > 4000) { showToast('Messaggio troppo lungo: al massimo 4000 caratteri.', 'error'); return; }
       haptic(6);
 
       const cfg = loadSupabaseConfig();
@@ -13116,7 +13966,7 @@ function renderClientFormStickySummary() {
         const isActive = c.id === _activeMsgClientId;
         return `
           <div class="msg-client-row ${unread > 0 ? 'has-unread' : ''} ${isActive ? 'active' : ''}"
-            onclick="openMsgChatById('${c.id}')">
+            data-msg-client-id="${escapeHtml(c.id)}" onclick="openMsgChatById(this.dataset.msgClientId)">
             <div class="avatar" style="width:34px;height:34px;font-size:0.78rem;flex-shrink:0;">${escapeHtml(initials(getClientFullName(c)))}</div>
             <div style="flex:1;min-width:0;">
               <strong style="display:block;font-size:0.9rem;${unread > 0 ? '' : 'opacity:0.7'}">${escapeHtml(getClientFullName(c))}</strong>
@@ -13161,7 +14011,7 @@ function renderClientFormStickySummary() {
       const ticks = isSender ? renderTicks(m) : '';
       return `
         <div style="display:flex;flex-direction:column;align-items:${isSender ? 'flex-end' : 'flex-start'};">
-          <div data-msg-id="${m.id}" style="max-width:85%;padding:9px 13px;border-radius:${isSender ? '16px 4px 16px 16px' : '4px 16px 16px 16px'};background:${isSender ? 'rgba(229,9,20,0.16)' : 'rgba(255,255,255,0.07)'};border:1px solid ${isSender ? 'rgba(229,9,20,0.25)' : 'rgba(255,255,255,0.08)'};">
+          <div data-msg-id="${escapeHtml(m.id)}" style="max-width:85%;padding:9px 13px;border-radius:${isSender ? '16px 4px 16px 16px' : '4px 16px 16px 16px'};background:${isSender ? 'rgba(229,9,20,0.16)' : 'rgba(255,255,255,0.07)'};border:1px solid ${isSender ? 'rgba(229,9,20,0.25)' : 'rgba(255,255,255,0.08)'};">
             ${typeBadge}
             <span style="font-size:0.88rem;">${escapeHtml(m.text)}</span>
             <div style="display:flex;align-items:center;justify-content:flex-end;gap:2px;margin-top:3px;">
@@ -13228,6 +14078,7 @@ function renderClientFormStickySummary() {
       const input = document.getElementById('msgChatInput');
       const text = input?.value?.trim();
       if (!text || !_activeMsgClientToken || !_activeMsgClientId) return;
+      if (text.length > 4000) { showToast('Messaggio troppo lungo: al massimo 4000 caratteri.', 'error'); return; }
       const cfg = loadSupabaseConfig();
       const token = getAuthToken();
       const client = getClient(_activeMsgClientId);
@@ -13367,6 +14218,8 @@ function renderClientFormStickySummary() {
       document.getElementById('offlineBanner')?.classList.remove('show');
       cloud.lastErrorKind = '';
       recoverSessionIfOffline();
+      /* (se l'esito di un'eliminazione dell'account è rimasto sconosciuto, lo si richiede) */
+      recheckUnknownDeletion().catch(error => console.error(error));
       if (cloud.client && cloud.user && !cloud.allowLocalOnly) {
         /* Prima le novità dal cloud, poi l'invio di ciò che è stato fatto senza rete */
         refreshFromCloudIfNewer({ force: true })

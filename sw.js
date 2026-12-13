@@ -6,7 +6,8 @@
      connessione si apre comunque la copia salvata sul dispositivo.
    - Librerie da CDN a versione fissa: copia salvata (non cambiano mai).
    - Icone e manifest: copia salvata, aggiornata in sottofondo.
-   - Supabase, funzioni Netlify, Google, portale cliente: mai toccati.
+   - Supabase, funzioni Netlify, Google, portale cliente e sezione
+     alimentazione e allenamento (/coaching/): mai toccati.
 
    BUILD_ID viene scritto da scripts/make-dist.js a ogni pubblicazione:
    non serve più cambiare a mano il nome della cache.
@@ -113,6 +114,10 @@ self.addEventListener('fetch', event => {
   /* Tutto ciò che non è del sito (Supabase, Google, font) va sempre in rete */
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/.netlify/') || url.pathname.startsWith('/api/')) return;
+  /* Sezione alimentazione e allenamento: lavora sempre con i dati online e ha file
+     che cambiano nome a ogni pubblicazione. Una copia salvata potrebbe puntare a
+     file che non esistono più: va sempre presa dalla rete. */
+  if (url.pathname === '/coaching' || url.pathname.startsWith('/coaching/')) return;
   /* Portale cliente: contiene il link personale, non va mai salvato */
   if (url.pathname === '/client.html' || url.pathname === '/client') return;
   if (url.pathname === '/sw.js') return;

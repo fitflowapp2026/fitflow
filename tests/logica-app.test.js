@@ -23,6 +23,8 @@ vm.runInContext(`${extract('unione')}\n${extract('telefono')}\nthis.api = { merg
 const { mergeSnapshots, stableStringify, normalizeItalianPhone } = sandbox.api;
 vm.runInContext(`${extract('dati-completi')}\nthis.dati = { buildFullExport, emailMatchesAccount };`, sandbox);
 const { buildFullExport, emailMatchesAccount } = sandbox.dati;
+vm.runInContext(`${extract('incasso')}\nthis.incasso = { lessonRevenueValue, planPriceForRevenue, isFreeSessionLesson };`, sandbox);
+const { lessonRevenueValue } = sandbox.incasso;
 
 const tests = [];
 const test = (title, fn) => tests.push([title, fn]);
@@ -217,6 +219,50 @@ test('lezione eliminata altrove ma modificata davvero qui (nota, orario): viene 
   remote.lessons = remote.lessons.filter(l => l.id !== 'l1');
   const merged = mergeSnapshots(base(), local, remote);
   assert.ok(merged.lessons.some(l => l.id === 'l1'), 'il lavoro fatto qui non si perde');
+});
+
+// ── Incasso del mese ──
+const pacchetto4 = { id: 'k4', name: 'MENSILE (1 x week)', lessonsTotal: 4, totalPrice: 420 };
+const lezioniFatte = n => Array.from({ length: n }, (_, i) => ({ id: 'x' + i, planId: 'pX', clientId: 'cX', date: `2026-12-0${i + 1}`, time: '10:00', status: 'done' }));
+
+test('incasso: ogni lezione vale prezzo ÷ lezioni del pacchetto', () => {
+  const plan = { id: 'pX', clientId: 'cX', packageId: 'k4', totalPrice: 420, bonusLessons: 0 };
+  const lessons = lezioniFatte(4);
+  const total = lessons.reduce((sum, l) => sum + lessonRevenueValue(l, plan, pacchetto4, {}, lessons, true), 0);
+  assert.strictEqual(total, 420);
+  assert.strictEqual(lessonRevenueValue({ ...lessons[0], status: 'scheduled' }, plan, pacchetto4, {}, lessons, true), 0, 'una lezione non fatta non entra');
+});
+
+test('incasso: le lezioni bonus non fanno rendere il pacchetto più del suo prezzo', () => {
+  // 4 lezioni a 420 € con 2 bonus: prima risultavano 630 €
+  const plan = { id: 'pX', clientId: 'cX', packageId: 'k4', totalPrice: 420, bonusLessons: 2 };
+  const lessons = lezioniFatte(6);
+  const values = lessons.map(l => lessonRevenueValue(l, plan, pacchetto4, {}, lessons, true));
+  assert.deepStrictEqual(values, [105, 105, 105, 105, 0, 0], 'contano le prime 4 in ordine di data');
+  // l'ordine della lista non conta, conta la data
+  const shuffled = [lessons[5], lessons[2], lessons[0], lessons[4], lessons[1], lessons[3]];
+  assert.strictEqual(lessonRevenueValue(lessons[5], plan, pacchetto4, {}, shuffled, true), 0);
+  assert.strictEqual(lessonRevenueValue(lessons[0], plan, pacchetto4, {}, shuffled, true), 105);
+});
+
+test('incasso: il prezzo del cliente vale solo per il suo pacchetto attivo', () => {
+  const pack99 = { id: 'k99', name: 'PACK 99', lessonsTotal: 3, totalPrice: 0 };
+  const oldPlan = { id: 'pOld', clientId: 'cX', packageId: 'k99', totalPrice: 0 };
+  const client = { id: 'cX', packagePrice: 1200, activePlanId: 'pNew' };
+  const lesson = { id: 'y1', planId: 'pOld', clientId: 'cX', date: '2026-10-01', time: '10:00', status: 'done' };
+  assert.strictEqual(lessonRevenueValue(lesson, oldPlan, pack99, client, [lesson], false), 0, 'prima valeva 1200 ÷ 3 = 400 €');
+  assert.strictEqual(lessonRevenueValue(lesson, oldPlan, pack99, client, [lesson], true), 400, 'pacchetto attivo senza prezzo proprio: vale il prezzo del cliente');
+  assert.strictEqual(lessonRevenueValue(lesson, { ...oldPlan, totalPrice: 99 }, pack99, client, [lesson], false), 33, 'il prezzo salvato sul pacchetto vale sempre');
+});
+
+test('incasso: le free session valgono 0 anche se la lezione non è segnata come free session', () => {
+  const freePkg = { id: 'kF', name: 'FREE SESSION', lessonsTotal: 1, totalPrice: 0 };
+  const plan = { id: 'pF', clientId: 'cX', packageId: 'kF', totalPrice: 0 };
+  const client = { id: 'cX', packagePrice: 70, activePlanId: 'pF' };
+  const lesson = { id: 'z1', planId: 'pF', clientId: 'cX', date: '2026-04-01', time: '10:00', status: 'done', lessonType: 'personal' };
+  assert.strictEqual(lessonRevenueValue(lesson, plan, freePkg, client, [lesson], true), 0);
+  const personal = { id: 'pP', clientId: 'cX', packageId: 'k4', totalPrice: 420 };
+  assert.strictEqual(lessonRevenueValue({ ...lesson, planId: 'pP', lessonType: 'free_session' }, personal, pacchetto4, client, [], true), 0);
 });
 
 test('numeri di telefono: prefisso +39 sempre corretto', () => {

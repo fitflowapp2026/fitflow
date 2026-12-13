@@ -4935,12 +4935,6 @@
       });
     }
 
-    function getPackageUnitValue(pkg) {
-      const lessonsTotal = Number(pkg?.lessonsTotal || 0);
-      const totalPrice = Number(pkg?.totalPrice || 0);
-      return lessonsTotal > 0 ? totalPrice / lessonsTotal : 0;
-    }
-
     function seedPackages() {
       return [
         { id: uid('pkg'), name: 'Start 8', lessonsTotal: 8, weeks: 4, perWeek: 2, duration: 60, totalPrice: 0, createdAt: new Date().toISOString() },
@@ -4968,12 +4962,49 @@
       return Number((pkg || getPackage(plan?.packageId))?.totalPrice || 0);
     }
 
-    function getPlanUnitValue(plan, pkg = null, client = null, lesson = null) {
-      if (lesson && (lesson.lessonType || lesson.type) === 'free_session') return 0;
-      const packageObj = pkg || getPackage(plan?.packageId);
-      const lessonsTotal = Number(packageObj?.lessonsTotal || 0);
-      const totalPrice = getPlanTotalPrice(plan, packageObj, client);
-      return lessonsTotal > 0 ? totalPrice / lessonsTotal : 0;
+    /* ── Incasso del mese ────────────────────────────────────────────
+       Ogni lezione fatta vale prezzo del pacchetto ÷ lezioni del pacchetto.
+       Regole (le funzioni tra i segnaposto "prova:incasso" vengono eseguite
+       da tests/logica-app.test.js: non spostare i segnaposto):
+       - free session: 0 €, anche se la lezione non è segnata come free session
+         ma il pacchetto lo è;
+       - lezioni bonus o oltre quelle del pacchetto: 0 €, così un pacchetto non
+         rende mai più del suo prezzo (contano le prime in ordine di data);
+       - il prezzo del cliente si usa solo per il suo pacchetto attivo: un
+         pacchetto vecchio senza prezzo non prende il prezzo di quello nuovo. */
+    /* prova:incasso:inizio */
+    function isFreeSessionLesson(lesson, plan, pkg) {
+      if ((lesson?.lessonType || lesson?.type) === 'free_session') return true;
+      if ((plan?.planType || plan?.type) === 'free_session') return true;
+      return String(pkg?.name || '').toUpperCase().replace(/\s+/g, '') === 'FREESESSION';
+    }
+
+    function planPriceForRevenue(plan, pkg, client, isActivePlan) {
+      const direct = Number(plan?.totalPrice || 0);
+      if (direct > 0) return direct;
+      const clientPrice = Number(client?.packagePrice || 0);
+      if (clientPrice > 0 && isActivePlan) return clientPrice;
+      return Number(pkg?.totalPrice || 0);
+    }
+
+    function lessonRevenueValue(lesson, plan, pkg, client, planLessons, isActivePlan) {
+      if (!lesson || lesson.status !== 'done' || !plan) return 0;
+      if (isFreeSessionLesson(lesson, plan, pkg)) return 0;
+      const lessonsTotal = Number(pkg?.lessonsTotal || 0);
+      if (lessonsTotal <= 0) return 0;
+      const doneInPlan = (planLessons || [])
+        .filter(item => item && item.status === 'done')
+        .sort((a, b) => `${a.date} ${a.time || ''} ${a.id}`.localeCompare(`${b.date} ${b.time || ''} ${b.id}`));
+      if (doneInPlan.findIndex(item => item.id === lesson.id) >= lessonsTotal) return 0;
+      return planPriceForRevenue(plan, pkg, client, isActivePlan) / lessonsTotal;
+    }
+    /* prova:incasso:fine */
+
+    function getLessonRevenue(lesson) {
+      const plan = getPlan(lesson?.planId);
+      if (!plan) return 0;
+      const isActivePlan = getActivePlan(lesson.clientId)?.id === plan.id;
+      return lessonRevenueValue(lesson, plan, getPackage(plan.packageId), getClient(lesson.clientId), getLessonsForPlan(plan.id), isActivePlan);
     }
 
 
@@ -6774,11 +6805,7 @@
       const newClients = state.clients.filter(client => sameMonth(new Date(client.createdAt || client.startDate || new Date()), monthDate)).length;
       const revenue = lessons
         .filter(item => item.status === 'done')
-        .reduce((sum, lesson) => {
-          const plan = getPlan(lesson.planId);
-          const pkg = getPackage(plan?.packageId);
-          return sum + getPlanUnitValue(plan, pkg, getClient(lesson.clientId), lesson);
-        }, 0);
+        .reduce((sum, lesson) => sum + getLessonRevenue(lesson), 0);
       const snapshot = { lessons, done, cancelled, scheduled, total, newClients, revenue };
       derived.monthSnapshots.set(key, snapshot);
       return snapshot;
@@ -9875,11 +9902,7 @@ function applyReportFilter() {
       const totalMonthlyLessons = lessons.filter(item => item.status !== 'cancelled').length;
       const monthlyBalance = lessons
         .filter(item => item.status === 'done')
-        .reduce((sum, lesson) => {
-          const plan = getPlan(lesson.planId);
-          const pkg = getPackage(plan?.packageId);
-          return sum + getPlanUnitValue(plan, pkg, getClient(lesson.clientId), lesson);
-        }, 0);
+        .reduce((sum, lesson) => sum + getLessonRevenue(lesson), 0);
 
       const freeCompleted = monthLessonsByType.free_session.filter(item => item.status === 'done').length;
       const freeScheduled = monthLessonsByType.free_session.filter(item => item.status === 'scheduled').length;
@@ -9949,12 +9972,10 @@ function applyReportFilter() {
       el.reportTopPackages.innerHTML = packageRows.length ? packageRows.slice(0, 8).map(([name, count]) => `<div class="summary-row"><span>${escapeHtml(name)}</span><span class="tag gold">${count}</span></div>`).join('') : '<div class="muted">Nessun movimento commerciale</div>';
 
       const freeBalance = monthLessonsByType.free_session.filter(item => item.status === 'done').reduce((sum, lesson) => {
-        const plan = getPlan(lesson.planId);
-        return sum + getPackageUnitValue(getPackage(plan?.packageId));
+        return sum + getLessonRevenue(lesson);
       }, 0);
       const personalBalance = monthLessonsByType.personal.filter(item => item.status === 'done').reduce((sum, lesson) => {
-        const plan = getPlan(lesson.planId);
-        return sum + getPackageUnitValue(getPackage(plan?.packageId));
+        return sum + getLessonRevenue(lesson);
       }, 0);
 
       el.reportFreeSession.innerHTML = renderClientRows(freeClients, 'free', 'blue') + renderTypeSection([
